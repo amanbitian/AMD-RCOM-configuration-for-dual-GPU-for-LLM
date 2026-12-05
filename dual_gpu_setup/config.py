@@ -25,10 +25,21 @@ class ProjectConfig:
     # chat_history.sqlite3 next to the metrics DB.
     store_chat_history: bool = True
     chat_history_path: str = ""
+    context_telemetry: bool = True
+    context_retention_days: int = 30
+    context_pressure_thresholds: tuple[int, ...] = (70, 85, 95)
     # Watertight, zero-config attribution: a client needs no API key or pre-registration. It
     # names itself via its Bearer key or an X-DGPU-Project header and the project is created on
     # first use; anything unnamed is tracked under default_project so nothing is ever untracked.
     default_project: str = "unassigned"
+    # Shared folder (on a partition both operating systems mount) through which this install exports its own
+    # history and imports the other OS's. Empty = no sharing. A relative path is relative to this config file.
+    # `--exchange-dir` overrides it. See docs/CROSS_OS_HISTORY.md.
+    exchange_dir: str = ""
+    # Where this install keeps its databases, logs and archives when `--data-dir` is not given. A relative path is
+    # relative to this config file. Point both operating systems' configs at one folder on a partition both mount
+    # to keep a single shared store. Empty = ./chat_runs next to the config file.
+    data_dir: str = ""
 
 
 @dataclass(slots=True)
@@ -152,8 +163,8 @@ class ModelConfig:
     reasoning_budget: int | None = None
     reasoning_effort: str = "default"
     # Speculative decoding (lossless): either an external draft model or an embedded head
-    # (Qwen3.8 MTP) proposes tokens that the target verifies. `spec_type` is empty by default,
-    # preserving ordinary decode; use "draft-mtp" only for a GGUF containing nextn tensors.
+    # proposes tokens that the target verifies. "draft-mtp" loads nextn tensors from the
+    # target GGUF or from a separate MTP GGUF selected by draft_model.
     # draft_model is a path/glob resolved like `path`. The remaining knobs map to modern
     # llama.cpp --spec-draft-* flags, with runtime-compatible legacy spellings when needed.
     draft_model: str = ""
@@ -259,6 +270,14 @@ def load_config(path: str | Path) -> AppConfig:
         raise SystemExit(
             f"discovery.multi_gpu_runtime must be 'configured' or 'lmstudio', got {discovery.multi_gpu_runtime!r}"
         )
+    thresholds = project_raw.get("context_pressure_thresholds", project_defaults.context_pressure_thresholds)
+    if (not isinstance(thresholds, (list, tuple)) or not thresholds
+            or any(type(value) is not int or not 0 < value <= 100 for value in thresholds)
+            or list(thresholds) != sorted(set(thresholds))):
+        raise SystemExit("project.context_pressure_thresholds must be increasing integer percentages from 1 to 100.")
+    retention_days = project_raw.get("context_retention_days", project_defaults.context_retention_days)
+    if type(retention_days) is not int or retention_days < 1:
+        raise SystemExit("project.context_retention_days must be a positive integer.")
     project = ProjectConfig(
         name=str(project_raw.get("name", project_defaults.name)),
         suite_prefix=str(project_raw.get("suite_prefix", project_defaults.suite_prefix)),
@@ -268,7 +287,12 @@ def load_config(path: str | Path) -> AppConfig:
         start_timeout_seconds=int(project_raw.get("start_timeout_seconds", project_defaults.start_timeout_seconds)),
         store_chat_history=bool(project_raw.get("store_chat_history", project_defaults.store_chat_history)),
         chat_history_path=_expand(str(project_raw.get("chat_history_path", ""))),
+        context_telemetry=bool(project_raw.get("context_telemetry", project_defaults.context_telemetry)),
+        context_retention_days=retention_days,
+        context_pressure_thresholds=tuple(thresholds),
         default_project=str(project_raw.get("default_project", project_defaults.default_project)) or "unassigned",
+        exchange_dir=_expand(str(project_raw.get("exchange_dir", ""))),
+        data_dir=_expand(str(project_raw.get("data_dir", ""))),
     )
     policy = PolicyConfig(
         vram_safety_fraction=float(policy_raw.get("vram_safety_fraction", policy_defaults.vram_safety_fraction)),
@@ -447,10 +471,6 @@ def validate_config(config: AppConfig) -> None:
         if unknown:
             raise SystemExit(
                 f"Model '{model.name}' has unsupported spec_type value(s): {', '.join(sorted(unknown))}."
-            )
-        if "draft-mtp" in spec_types and model.draft_model:
-            raise SystemExit(
-                f"Model '{model.name}' cannot combine embedded draft-mtp with draft_model."
             )
         if model.draft_max < 0 or model.draft_min < 0 or not 0.0 <= model.draft_p_min <= 1.0:
             raise SystemExit(

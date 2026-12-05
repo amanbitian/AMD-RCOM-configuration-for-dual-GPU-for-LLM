@@ -9,7 +9,38 @@ Nothing is deleted, nothing existing is rewritten, and every row says which OS i
 WAL side files, and Windows Fast Startup) is how databases get corrupted. `/api/health` warns when `--data-dir` is on an
 NTFS/FAT partition. Share *files* instead.
 
-## Share continuously: `--exchange-dir`
+## One shared store (this machine, since 21 Nov 2026)
+
+Both installs use the same data folder on the WD Black NVMe, so each OS shows everything with no copying:
+
+| | Windows | Ubuntu |
+|---|---|---|
+| Databases, logs, archives, backups | `D:\dual-gpu-data\chat_runs` | `/media/pratap/WD balck/dual-gpu-data/chat_runs` (also reachable as `~/dual-gpu-data/chat_runs`, a link) |
+| Set by | `[project] data_dir` in `example.dual_gpu.toml` | `[project] data_dir` in `~/dual-gpu-data/dual_gpu.toml` |
+
+Nothing changes in how either service is started: with no `--data-dir`, both `app.py` and `launch_service.py` use the
+config's `data_dir`. If that folder is missing (disk not mounted), the service refuses to start instead of creating a
+second, empty store. A service started on the parent of the real folder is refused too.
+
+This is safe because the machine dual-boots: only one OS uses the files at a time. Two conditions:
+- **Windows Fast Startup and hibernation off.** Otherwise Windows leaves the partition half-open and Ubuntu's writes
+  can corrupt it.
+- **Shut down fully before booting the other OS.**
+
+The F: drive (a spinning disk) was measured at about 45 ms per committed write, the WD Black NVMe at well under 1 ms;
+that is why the store is on D:. Earlier copies are kept as backups, not used: `F:\Projects\Dual_gpu_setup\chat_runs`
+(the old Windows store), `~/dual-gpu-data/chat_runs.linux-only-20261121` (the old Ubuntu store), and
+`~/dual-gpu-data/stray-service-20261121` (a service that was started on the wrong folder for 27 minutes; its rows were
+merged into the store). The build and switch reports are in `D:\dual-gpu-data`.
+
+The exchange folder below is for two machines that are on at the same time; this machine no longer uses it.
+
+## Share continuously: `exchange_dir` / `--exchange-dir`
+
+Set `exchange_dir` in the `[project]` section of each install's config (a relative path is relative to the config
+file); `--exchange-dir` on the command line overrides it. Both configs in use already set it:
+`example.dual_gpu.toml` (Windows, `../../dual-gpu-exchange` = `F:\dual-gpu-exchange`) and `~/dual-gpu-data/dual_gpu.toml`
+(Ubuntu). The service prints `Sharing history with the other OS through ...` at start.
 
 Point both installs at one shared folder (for example on the NTFS data partition that Linux mounts):
 
@@ -61,8 +92,9 @@ report is `IMPORT_REPORT.txt` in the snapshot folder.
 
 ## The OS toggle
 
-The dashboard header has **All / Windows / Ubuntu**. It filters the overview, analytics, run history, training runs and
-the saved hardware log. The choice is remembered per browser. The hardware log's **Saved data** button jumps to the time
+The dashboard header has **All / Windows / Ubuntu** and opens on **All**. It filters the overview, analytics, run history,
+training runs and the saved hardware log. In Run history, search covers all matching runs and **Oldest** jumps to the last page.
+The hardware log's **Saved data** button jumps to the time
 span that has samples for the chosen OS (the Windows samples are from 14 Nov 2026, outside the default last-hour view).
 Live panels (current GPU readings, loaded models) always show this machine.
 

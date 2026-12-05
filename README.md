@@ -588,9 +588,63 @@ Important:
 - multi-GPU models run last
 - `tensor_split` should be tuned to your hardware, not guessed randomly
 
+### Qwen 4 GGUF
+
+Install a backend with Qwen 4 support, such as upstream llama.cpp b12969 or later.
+If the configured upstream build is older, Qwen 4 can use LM Studio's bundled backend.
+LM Studio's Windows ROCm runtime 2.86.0 reports upstream commit `59b7165`.
+[llama.cpp Qwen 4 support](https://github.com/ggml-org/llama.cpp/pull/33626)
+
+Once every shard finishes downloading, refresh models in the dashboard. For an
+explicit TOML entry, point `path` at the first shard. The dashboard discovers the
+complete GGUF automatically. The runner uses mmap and lazy loading for Qwen 4's
+n-gram embedding table and excludes it from the default GPU weight estimate.
+For a split deployment it defaults to layer splitting. Start at 16,384 context
+tokens and check placement before raising the context or changing the split.
+
+Speculative decoding is opt-in. The Unsloth quants have an embedded MTP head.
+Add `spec_type = "draft-mtp"` and `draft_max = 3` to a configured model to compare
+with plain decoding. For the ggml-org quantizations, also set `draft_model` to the
+matching local MTP GGUF. [Unsloth GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+[ggml-org GGUFs](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF)
+
 ## Config File Guide
 
 The main config file is TOML.
+
+### Context Window Analyzer
+
+Open **Context window** to see the latest logical input per loaded model, slot
+information when the backend provides it, and history for recent requests. One
+split model has one logical context. The request inspector shows the category
+breakdown, prefill and decode speeds, and any recorded GPU telemetry for that run.
+
+The analyzer writes counts and category labels to `context_telemetry.sqlite3`.
+The existing conversation archive has its own setting. The analyzer reuses usage
+reported by llama.cpp and probes its tokenizer in a bounded background queue.
+The reported count is the source of truth for logical input. Individual message
+and schema counts can differ from their contribution after chat-template rendering.
+Unsupported measurements remain unavailable. Cached tokens are part of the input,
+and deferred tools and output reserve are tracked separately.
+
+```toml
+[project]
+context_telemetry = true
+context_retention_days = 30
+context_pressure_thresholds = [70, 85, 95]
+```
+
+Clients can send optional `context_metadata` on chat requests. Use
+`message_sources` to map a zero-based message index to `skills`, `memory`,
+`repository`, `retrieval`, `compacted_history`, or `prior_reasoning` when the
+application knows the source. Use `mcp_tool_indices` for zero-based indices into
+`tools`, `deferred_tool_tokens` for a caller-supplied count, `compacted` to flag a
+compaction event, and `expect_prefix_reuse` to check reuse for known stable prompts.
+Set `X-DGPU-Session` on OpenAI-compatible calls to group related requests.
+
+Read or export samples with `GET /api/context`. Pass `run_id`, `project_id`,
+`session_id`, or `os` to filter the results. Registered clients also get the
+logical context budget in their existing metrics JSONL.
 
 See [example.dual_gpu.toml](F:/Projects/Dual_gpu_setup/example.dual_gpu.toml) for Windows and
 [example.dual_gpu.ubuntu.toml](F:/Projects/Dual_gpu_setup/example.dual_gpu.ubuntu.toml) for Ubuntu.
@@ -801,6 +855,45 @@ This gives you:
 - per-task output
 - server startup logs
 - basic VRAM diagnostics
+
+## Inference benchmarks
+
+Run benchmarks through the coding gateway against configured model aliases. For a clean baseline, wait for both
+lanes to be idle. To benchmark a split model, deploy it in Both GPUs mode and pass `--expect-lanes r9700,9070xt`.
+Each report records the serving lanes, model shard fingerprints, runtime build, inference tuning flags, native
+prefill and decode speeds, and full request time. It also records draft acceptance when the backend reports it.
+The default run warms up the model once and requests uncached prompts for measurement.
+
+```bash
+python scripts/benchmark_inference.py run --model qwen-plain --lane r9700 --suite geometry.json --label plain
+python scripts/benchmark_inference.py run --model qwen-mtp --lane r9700 --suite geometry.json --label mtp
+python scripts/benchmark_inference.py compare --baseline baselines/windows-plain-qwen-plain.json --candidate baselines/windows-mtp-qwen-mtp.json
+python scripts/benchmark_inference.py save-profile --baseline baselines/windows-plain-qwen-plain.json --candidate baselines/windows-mtp-qwen-mtp.json --name geometry --out runs/geometry-profile.json
+```
+
+Use the filenames printed by the tool for your OS. A suite may contain multiple cases with different token limits.
+Use an `expected_json` value for a structured answer or `expected_text` for an exact text answer. Add an OpenAI
+`response_format` to a case when the workload uses constrained decoding.
+
+```json
+{
+  "id": "geometry",
+  "reasoning_effort": "none",
+  "cases": [
+    {
+      "name": "post-center",
+      "prompt": "Return only the point x=2, y=3, z=-4 as a JSON array in x,y,z order.",
+      "max_tokens": 64,
+      "expected_json": [2, 3, -4]
+    }
+  ]
+}
+```
+
+The built-in suite measures speed. Saving a profile requires checked outputs on every sample, verified lane and
+runtime data, matching model weights and workload, and an improvement above the comparison tolerance. The saved
+profile records the tested deployment settings and run IDs for reuse in your configuration. Re-run the comparison
+when you change the driver or runtime.
 
 ## How Other Applications Can Connect
 

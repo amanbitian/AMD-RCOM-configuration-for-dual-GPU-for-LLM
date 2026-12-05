@@ -22,9 +22,11 @@ def template_reasoning(template: str, architecture: str = "") -> dict[str, Any]:
     match = re.search(r"reasoning_effort\s*\|\s*default\(['\"]([a-z]+)['\"]\)", template)
     if not match:
         match = re.search(r"set\s+reasoning_effort\s*=\s*['\"]([a-z]+)['\"]", template)
+    if not match:
+        match = re.search(r"reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['\"]([a-z]+)['\"]", template)
     if match:
         default = match.group(1)
-    order = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    order = ["minimal", "low", "medium", "high", "xhigh", "max", "off"]
     levels = sorted(set(levels), key=lambda level: order.index(level) if level in order else len(order))
     return {"efforts": ["default", *levels], "default_effort": default,
             "budget_tokens": None, "budget_policy": "model_controlled",
@@ -69,7 +71,7 @@ def coding_request(payload: dict[str, Any], *, capabilities: dict[str, Any],
         result["reasoning_effort"] = effort
     if "chat_template_kwargs" in result:
         result["chat_template_kwargs"] = kwargs
-    disabled = effort == "none" or kwargs.get("enable_thinking") is False
+    disabled = effort in {"none", "off"} or kwargs.get("enable_thinking") is False
     metadata = {"effort": effort, "effective_effort": (
                     "none" if disabled else capabilities["default_effort"] if effort == "default" else effort),
                 "budget_tokens": None, "budget_policy": "model_controlled",

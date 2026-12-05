@@ -68,6 +68,22 @@ def test_tensor_inventory_detects_embedded_mtp_without_reading_data(gguf_writer)
     assert gguf.has_embedded_mtp(plain) is False
 
 
+def test_qwen4_ple_and_mtp_can_be_in_later_shards(gguf_writer):
+    first = gguf_writer("qwen4-00001-of-00003.gguf", {"tokenizer.ggml.pre": "qwen4"}, ["output.weight"])
+    second = gguf_writer("qwen4-00002-of-00003.gguf", {}, ["blk.40.nextn.eh_proj.weight"])
+    assert gguf.model_file_error(first).endswith("qwen4-00003-of-00003.gguf")
+    assert gguf.qwen4_ple_bytes(first) == 0
+
+    third = gguf_writer("qwen4-00003-of-00003.gguf", {"general.alignment": 64}, [gguf.QWEN4_PLE])
+    data_start = (third.stat().st_size + 63) // 64 * 64
+    with third.open("r+b") as handle:
+        handle.truncate(data_start + 512)
+    assert gguf.model_file_error(first) is None
+    assert "first GGUF shard" in gguf.model_file_error(second)
+    assert gguf.has_embedded_mtp(first)
+    assert gguf.qwen4_ple_bytes(first) == 512
+
+
 def test_bad_magic_raises(tmp_path: Path):
     path = tmp_path / "not_gguf.bin"
     path.write_bytes(b"NOPE" + b"\x00" * 20)

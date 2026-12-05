@@ -10,6 +10,10 @@ start_timeout_seconds = 900
 # inference path stays fast. Set false only when content retention is not wanted.
 store_chat_history = true
 # chat_history_path = "G:/llm-archive/chat_history.sqlite3"
+# One shared store for Windows and Ubuntu (this machine dual-boots, so only one OS uses it at a time): databases, logs,
+# archives and backups on the WD Black NVMe, which Windows sees as D: and Ubuntu as /media/pratap/WD balck.
+# Keep Windows Fast Startup off and shut down fully before booting the other OS. See docs/CROSS_OS_HISTORY.md.
+data_dir = "D:/dual-gpu-data/chat_runs"
 
 [discovery]
 lmstudio_home = "C:/Users/user/.lmstudio"

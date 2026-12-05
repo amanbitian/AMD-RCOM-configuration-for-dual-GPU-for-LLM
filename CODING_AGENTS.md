@@ -192,8 +192,9 @@ draft_max = 2
 draft_p_min = 0.1
 ```
 
-Deployment inspects the GGUF tensor inventory and refuses `draft-mtp` when the embedded head
-is absent. Start with one serving slot and benchmark widths 2-4 on real prompts before combining
+Deployment checks the GGUF tensor inventory for the MTP head. Use `draft_model` with
+`spec_type = "draft-mtp"` if the head ships in a separate GGUF, as it does for ggml-org's Qwen 4.
+Start with one serving slot and benchmark widths 2-4 on real prompts before combining
 MTP with a large shared context or high parallelism. The runtime must support `--spec-type`.
 
 An external draft remains available for models without an embedded prediction head:

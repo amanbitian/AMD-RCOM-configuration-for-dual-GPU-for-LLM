@@ -21,11 +21,16 @@ class PreparedModel:
     name: str
     path: Path
     size_gb: float
+    ple_gb: float = 0.0
+
+    @property
+    def gpu_size_gb(self) -> float:
+        return max(0.0, self.size_gb - self.ple_gb)
 
 
 class SharedQueue:
     def __init__(self, models: list[PreparedModel]):
-        self._models = list(sorted(models, key=lambda item: item.size_gb))
+        self._models = list(sorted(models, key=lambda item: item.gpu_size_gb))
         self._lock = threading.Lock()
 
     def pull_largest(self, max_gb: float, lane_key: str) -> PreparedModel | None:
@@ -34,7 +39,7 @@ class SharedQueue:
                 model = self._models[index]
                 if model.source.pin_lane and model.source.pin_lane != lane_key:
                     continue
-                if model.size_gb <= max_gb:
+                if model.gpu_size_gb <= max_gb:
                     return self._models.pop(index)
         return None
 
@@ -43,7 +48,7 @@ class SharedQueue:
             for index, model in enumerate(self._models):
                 if model.source.pin_lane and model.source.pin_lane != lane_key:
                     continue
-                if model.size_gb <= max_gb:
+                if model.gpu_size_gb <= max_gb:
                     return self._models.pop(index)
             return None
 
@@ -121,17 +126,24 @@ def cache_types_from_args(*arg_lists: list[str] | None) -> tuple[str, str]:
 def offloaded_weights_gb(model_path: Path, size_gb: float, *arg_lists: list[str] | None, gpu_layers: int | None = None) -> float:
     """Weights that stay in system RAM instead of VRAM: `--cpu-moe` / `--n-cpu-moe N` keep the expert tensors of
     N (or all) layers on the CPU, and `-ngl N` below the layer count keeps whole layers there. The capacity check
-    used to count the entire file, which refused a 59 GB mixture-of-experts model that runs fine with its experts
-    on the CPU. Returns 0 whenever the layer count is unknown, so the check stays as strict as before."""
+    also excludes Qwen 4's host-side n-gram table. If the layer count is unknown, only the known size of
+    that table can be excluded."""
     args: list[str] = [str(a) for lst in arg_lists for a in (lst or [])]
+    # Qwen 4's n-gram table is read on the host. Explicit tensor or GGUF shard
+    # overrides can change placement, so leave the full size in the budget for them.
+    ple_gb = 0.0
+    if not {"--override-tensor", "-ot", "--shard", "--ple"} & set(args):
+        ple_gb = min(size_gb, gguf.qwen4_ple_bytes(model_path) / 1024**3)
+    if not {"--cpu-moe", "--n-cpu-moe", "-ngl", "--n-gpu-layers", "--gpu-layers"} & set(args) and gpu_layers is None:
+        return ple_gb
     try:
-        meta = gguf.read_metadata(model_path, wanted_keys=None)
+        meta = gguf.read_metadata(model_path, skip_tokenizer=True)
     except (OSError, gguf.GGUFParseError):
-        return 0.0
+        return ple_gb
     arch = meta.get("general.architecture")
     layers = meta.get(f"{arch}.block_count") if arch else None
     if not layers:
-        return 0.0
+        return ple_gb
     moe_layers = 0
     for index, arg in enumerate(args):
         if arg == "--cpu-moe":
@@ -142,7 +154,7 @@ def offloaded_weights_gb(model_path: Path, size_gb: float, *arg_lists: list[str]
             except ValueError:
                 pass
     expert_share = 0.9 if meta.get(f"{arch}.expert_count") else 0.0  # experts are most of an MoE model's bytes
-    offloaded = size_gb * expert_share * moe_layers / layers
+    offloaded = (size_gb - ple_gb) * expert_share * moe_layers / layers + ple_gb
     ngl = gpu_layers
     for index, arg in enumerate(args[:-1]):
         if arg in ("-ngl", "--n-gpu-layers", "--gpu-layers"):
@@ -175,7 +187,7 @@ def estimate_kv_cache_gb(model_path: Path, context_size: int, cache_type_k: str 
     ever reduce from the full-context baseline for a subset of layers.
     """
     try:
-        meta = gguf.read_metadata(model_path, wanted_keys=None)
+        meta = gguf.read_metadata(model_path, skip_tokenizer=True)
     except (OSError, gguf.GGUFParseError) as exc:
         return None, f"could not read GGUF metadata: {exc}"
 
@@ -223,11 +235,13 @@ def prepare_models(config: AppConfig) -> tuple[list[PreparedModel], list[Prepare
     single_gpu: list[PreparedModel] = []
     multi_gpu: list[PreparedModel] = []
     for model in config.models:
+        path = resolve_model_path(config, model)
         prepared = PreparedModel(
             source=model,
             name=model.name,
-            path=resolve_model_path(config, model),
+            path=path,
             size_gb=model_size_gb(config, model),
+            ple_gb=gguf.qwen4_ple_bytes(path) / 1024**3,
         )
         if model.multi_gpu:
             multi_gpu.append(prepared)
@@ -316,7 +330,7 @@ class DualGPUOrchestrator:
         for lane in self.config.lanes:
             if model.source.pin_lane and model.source.pin_lane != lane.key:
                 continue
-            if model.size_gb <= lane_capacity_gb(self.config, lane):
+            if model.gpu_size_gb <= lane_capacity_gb(self.config, lane):
                 return True
         return False
 
@@ -336,7 +350,7 @@ class DualGPUOrchestrator:
             self._run_model(model, lane, run_dir, summary)
 
     def _run_model(self, model: PreparedModel, lane: LaneConfig, run_dir: Path, summary: dict) -> None:
-        ctx = model.source.ctx_size or ctx_for(self.config, model.size_gb, lane.vram_gb)
+        ctx = model.source.ctx_size or ctx_for(self.config, model.gpu_size_gb, lane.vram_gb)
         print(f"[{lane.key}] loading {model.name} ({model.size_gb:.2f} GB, ctx={ctx})")
         process = LlamaServerProcess.for_single_lane(
             config=self.config,
@@ -399,7 +413,7 @@ class DualGPUOrchestrator:
             process.stop()
 
     def _run_multi_gpu_model(self, model: PreparedModel, lanes: list[LaneConfig], run_dir: Path, summary: dict) -> None:
-        ctx = model.source.ctx_size or ctx_for(self.config, model.size_gb, sum(lane.vram_gb for lane in lanes))
+        ctx = model.source.ctx_size or ctx_for(self.config, model.gpu_size_gb, sum(lane.vram_gb for lane in lanes))
         print(f"[multi] loading {model.name} across {', '.join(lane.key for lane in lanes)} (ctx={ctx})")
         process = LlamaServerProcess.for_multi_gpu(
             config=self.config,

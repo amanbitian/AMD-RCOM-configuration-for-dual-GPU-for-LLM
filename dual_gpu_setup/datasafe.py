@@ -123,8 +123,8 @@ _FOREIGN_FS = {"ntfs", "ntfs3", "fuseblk", "exfat", "vfat", "msdos"}
 
 
 def storage_warnings(path: Path | str, mounts_file: str = "/proc/mounts") -> list[str]:
-    """A live SQLite database must sit on the install's own native disk. On Linux, warn when the data
-    directory is on an NTFS/FAT partition (the shared Windows disk): that is where databases get corrupted."""
+    """On Linux, a reminder when the data directory is on an NTFS/FAT partition shared with Windows: a live SQLite
+    file there is safe only while the two systems never use it at the same time (dual boot, Fast Startup off)."""
     try:
         resolved = str(Path(path).resolve())
         best = ("", "")
@@ -138,9 +138,34 @@ def storage_warnings(path: Path | str, mounts_file: str = "/proc/mounts") -> lis
     except OSError:
         return []
     if best[1] in _FOREIGN_FS:
-        return [f"{path} is on a {best[1]} partition ({best[0]}). Keep the databases on this OS's native disk and share "
-                "history with --exchange-dir instead; a live SQLite file shared between Windows and Linux can be corrupted."]
+        return [f"{path} is on a {best[1]} partition ({best[0]}), shared with Windows. That is safe only while one OS "
+                "runs at a time: keep Windows Fast Startup and hibernation off, and shut down fully before booting the other OS."]
     return []
+
+
+DATABASE_NAMES = ("chatbot.sqlite3", "training.sqlite3")
+
+
+def configured_data_dir(config_path: Path | str) -> str | None:
+    """`[project] data_dir` from the config file, or None when it is not set (or the file cannot be read)."""
+    try:
+        from .config import load_config
+
+        return load_config(Path(config_path)).project.data_dir or None
+    except Exception:  # noqa: BLE001 - the caller falls back to ./chat_runs
+        return None
+
+
+def misplaced_data_dir(data_dir: Path | str) -> Path | None:
+    """The real data folder when `data_dir` is its parent by mistake (e.g. `~/dual-gpu-data` instead of
+    `~/dual-gpu-data/chat_runs`): `data_dir` has no database yet, but a subfolder already holds one. None otherwise."""
+    data_dir = Path(data_dir)
+    if any((data_dir / name).exists() for name in DATABASE_NAMES) or not data_dir.is_dir():
+        return None
+    for child in sorted(p for p in data_dir.iterdir() if p.is_dir()):
+        if any((child / name).exists() for name in DATABASE_NAMES):
+            return child
+    return None
 
 
 def verify_counts_not_lower(before: dict[str, int], after: dict[str, int]) -> list[str]:

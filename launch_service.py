@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
+from dual_gpu_setup.datasafe import configured_data_dir
 from dual_gpu_setup.host_info import default_config_name, detached_process_kwargs, os_info, os_log_line
 
 
@@ -105,7 +106,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ORIGIN",
         help="Allow a browser app origin to call the API; repeat for multiple origins.",
     )
-    parser.add_argument("--data-dir", default="./chat_runs", help="Data directory forwarded to app.py.")
+    parser.add_argument("--data-dir", default=None,
+                        help="Data directory forwarded to app.py. Default: [project] data_dir from the config, else ./chat_runs.")
     parser.add_argument(
         "--start",
         action="store_true",
@@ -165,19 +167,20 @@ def main() -> int:
         return 2
 
     app_path = Path(__file__).with_name("app.py")
+    data_dir = args.data_dir or configured_data_dir(args.config) or "./chat_runs"
     command = [
         sys.executable,
         str(app_path),
         "--config", args.config,
         "--host", args.host,
         "--port", str(args.port),
-        "--data-dir", args.data_dir,
+        "--data-dir", data_dir,
     ]
     for origin in args.cors_origin:
         command.extend(["--cors-origin", origin])
     command.append("--no-browser")  # this launcher opens the tab itself, once the service is healthy
 
-    log_dir = Path(args.data_dir).expanduser()
+    log_dir = Path(data_dir).expanduser()
     if not log_dir.is_absolute():
         log_dir = (Path(args.config).expanduser().resolve().parent / log_dir).resolve()
     log_dir.mkdir(parents=True, exist_ok=True)

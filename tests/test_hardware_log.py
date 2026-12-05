@@ -896,17 +896,25 @@ def test_benchmark_baseline_records_speed_and_energy_and_compare_flags_regressio
 
     class Fake(BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.headers["X-DGPU-Target"] == "r9700"
+            assert "lane" not in request and request["cache_prompt"] is False
             body = json.dumps({"usage": {"completion_tokens": 100, "prompt_tokens": 20},
-                               "timings": {"predicted_per_second": 50.0, "prompt_per_second": 800.0}}).encode()
+                               "timings": {"predicted_per_second": 50.0, "prompt_per_second": 800.0},
+                               "dgpu_run_id": "fake-run"}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
-            body = json.dumps({"gpus": {"b": {"energy_wh": 0.5, "temp_junction_c": {"max": 88.0}}}, "host": {}}).encode() \
-                if "summary" in self.path else json.dumps({"servers": []}).encode()
+            if self.path == "/api/runs/fake-run":
+                payload = {"target": "r9700", "lane_keys": ["r9700"], "model_name": "m"}
+            else:
+                assert "lane=r9700" in self.path
+                payload = {"gpus": {"r9700": {"energy_wh": 0.5, "temp_junction_c": {"max": 88.0}},
+                                    "other": {"energy_wh": 50.0}}, "host": {}}
+            body = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -919,7 +927,8 @@ def test_benchmark_baseline_records_speed_and_energy_and_compare_flags_regressio
     threading.Thread(target=server.serve_forever, daemon=True).start()
     bench = _load_bench()
     try:
-        result = bench.run_benchmark(f"http://127.0.0.1:{server.server_port}", "m", "r9700", reps=2, prompts=bench.PROMPTS[:1])
+        result = bench.run_benchmark(f"http://127.0.0.1:{server.server_port}", "m", "r9700", reps=2,
+                                     prompts=bench.PROMPTS[:1], warmups=0)
     finally:
         server.shutdown()
         server.server_close()

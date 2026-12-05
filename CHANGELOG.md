@@ -1,5 +1,42 @@
 # Changelog
 
+## 2026-11-21 - Clearer training status flags
+
+- Run status flags use plain words with a hover explanation, and a status legend sits above the runs table. A run
+  with no recent heartbeat shows as "No signal"; once a later run of the same name has resumed it, it shows as
+  "Interrupted" with "resumed as <id>" under it.
+- The generic "Run is lost: no heartbeat or step progress" banner now says when the run stopped reporting, at which
+  step, that its data is saved, and which run resumed it (with buttons for both). Display only: no status, metric or
+  stored value changes.
+- The service re-reads `dashboard.html` when the file changes, so UI edits show on the next page load without a
+  service restart (which can cost a running training job its lease).
+
+## 2026-11-21 - One shared store for Windows and Ubuntu
+
+- Both installs now use one data folder on the WD Black NVMe (`D:\dual-gpu-data\chat_runs` on Windows,
+  `/media/pratap/WD balck/dual-gpu-data/chat_runs` on Ubuntu): every run, log and telemetry row is visible on both, with
+  no copies. New `[project] data_dir` config setting, used by `app.py` and `launch_service.py` when `--data-dir` is not
+  given. The exchange folder is no longer used on this machine.
+- Built from the Ubuntu store (a superset of the Windows one: merging Windows added nothing) plus the rows a service
+  started on the wrong folder had recorded. Every table's count is at least that of each source; integrity ok.
+- Switched the running Ubuntu service between two training-lease renewals, carrying the lease, so training continued
+  (about 5 s of downtime; the trainer's next renewal landed on the new service).
+- Guards: the service refuses to start when the configured store is missing (disk not mounted) or when started on the
+  parent of the real data folder; a database missing runs cannot overwrite the shared snapshot; an import from the other
+  OS is preceded by a verified backup and followed by a row-count check.
+
+## 2026-11-21 - Ubuntu history visible on Windows
+
+- The 20 Nov import was one way (Windows into Ubuntu), so the Windows install still showed only its own runs. New
+  `[project] exchange_dir` config setting (relative to the config file; `--exchange-dir` still overrides). Both
+  installs' configs now point at the same shared folder (`F:\dual-gpu-exchange`), so each start exports this
+  install's history there and imports the other's, without changing how either service is launched.
+- The Ubuntu training and hardware history was exported there once (a 537 MB consistent snapshot). Rehearsed on a
+  copy of the Windows database: 10 Ubuntu training runs, 1.7M GPU samples, 98k host samples and 70 alerts are added
+  in about 4 s, no rows lost, no duplicates, and a second import adds nothing.
+- Training runs table: a Duration column (start to finish; live runs count up; a run that died without reporting a
+  finish stops at its last heartbeat). Dashboard restyle (CSS and nav icons only; no metric or behaviour change).
+
 ## 2026-11-20 - Windows history imported, All / Windows / Ubuntu toggle
 
 - **Windows history is now in the Linux dashboard.** The import tools existed but had never been run, so the Linux

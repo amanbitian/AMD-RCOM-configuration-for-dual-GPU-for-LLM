@@ -11,11 +11,15 @@ GGUF format reference: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md
 
 from __future__ import annotations
 
+import re
 import struct
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO
 
 _MAGIC = b"GGUF"
+SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+QWEN4_PLE = "per_layer_token_embd.weight"
 
 # GGUF value type -> (struct format char, byte size)
 _SCALAR_TYPES: dict[int, tuple[str, int]] = {
@@ -94,13 +98,14 @@ def _skip_value(f: BinaryIO, value_type: int) -> None:
     f.seek(scalar[1], 1)
 
 
-def read_metadata(path: Path, wanted_keys: set[str] | None = None) -> dict[str, Any]:
+def read_metadata(path: Path, wanted_keys: set[str] | None = None, *, skip_tokenizer: bool = False) -> dict[str, Any]:
     """Read the GGUF metadata key/value section.
 
     When `wanted_keys` is given, only those keys are decoded into the result; every
     other key is skipped (still correctly, just without allocating its value) so this
-    stays fast even on models with huge tokenizer vocabularies. Stops right after the
-    metadata section -- tensor info and tensor data are never read.
+    stays fast even on models with huge tokenizer vocabularies. `skip_tokenizer`
+    excludes the tokenizer section when only architecture fields are needed.
+    Stops right after the metadata section, before tensor info and data.
     """
     with open(path, "rb") as f:
         magic = f.read(4)
@@ -115,15 +120,35 @@ def read_metadata(path: Path, wanted_keys: set[str] | None = None) -> dict[str, 
         for _ in range(kv_count):
             key = _read_value(f, _STRING_TYPE)
             value_type = _read_u32(f)
-            if wanted_keys is None or key in wanted_keys:
+            if (wanted_keys is None or key in wanted_keys) and not (skip_tokenizer and key.startswith("tokenizer.")):
                 metadata[key] = _read_value(f, value_type)
             else:
                 _skip_value(f, value_type)
         return metadata
 
 
-def tensor_names(path: Path) -> list[str]:
-    """Return tensor names from the GGUF header without reading tensor data."""
+def model_shards(path: Path) -> list[Path]:
+    """Return the expected files for a numbered GGUF, in llama.cpp load order."""
+    match = SHARD_RE.search(path.name)
+    if not match:
+        return [path]
+    total = int(match[2])
+    return [path.with_name(f"{path.name[:match.start()]}-{index:05d}-of-{match[2]}{path.suffix}")
+            for index in range(1, total + 1)]
+
+
+def model_file_error(path: Path) -> str | None:
+    shards = model_shards(path)
+    if not shards or path != shards[0]:
+        return f"Select the first GGUF shard for {path.name}."
+    for shard in shards:
+        if not shard.is_file():
+            return f"Model file does not exist: {shard}"
+    return None
+
+
+def _tensor_directory(path: Path) -> tuple[dict[str, int], int]:
+    """Read tensor names and their storage offsets without reading weights."""
     with open(path, "rb") as f:
         magic = f.read(4)
         if magic != _MAGIC:
@@ -133,24 +158,76 @@ def tensor_names(path: Path) -> list[str]:
             raise GGUFParseError(f"Unsupported GGUF version {version}: {path}")
         tensor_count = _read_u64(f)
         kv_count = _read_u64(f)
+        alignment = 32
         for _ in range(kv_count):
-            _read_value(f, _STRING_TYPE)
-            _skip_value(f, _read_u32(f))
+            key = _read_value(f, _STRING_TYPE)
+            value_type = _read_u32(f)
+            if key == "general.alignment":
+                alignment = _read_value(f, value_type)
+            else:
+                _skip_value(f, value_type)
 
-        names: list[str] = []
+        offsets: dict[str, int] = {}
         for _ in range(tensor_count):
-            names.append(_read_value(f, _STRING_TYPE))
+            name = _read_value(f, _STRING_TYPE)
             dimension_count = _read_u32(f)
             for _ in range(dimension_count):
                 _read_u64(f)
             _read_u32(f)  # tensor type
-            _read_u64(f)  # tensor-data offset
-        return names
+            offsets[name] = _read_u64(f)
+        if not isinstance(alignment, int) or alignment <= 0:
+            raise GGUFParseError(f"Invalid GGUF alignment: {alignment}")
+        data_start = (f.tell() + alignment - 1) // alignment * alignment
+        return offsets, data_start
+
+
+def tensor_names(path: Path) -> list[str]:
+    return list(_tensor_directory(path)[0])
 
 
 def has_embedded_mtp(path: Path) -> bool:
     """Qwen GGUFs expose their embedded MTP prediction head as `*.nextn.*` tensors."""
-    return any(".nextn." in name.lower() for name in tensor_names(path))
+    return any(".nextn." in name.lower() for shard in model_shards(path) for name in tensor_names(shard))
+
+
+@lru_cache(maxsize=128)
+def _is_qwen4(path: Path, size: int, mtime_ns: int) -> bool:
+    # The qwen4exp architecture also identifies Qwen3.8 Flash Next.
+    return read_metadata(path, {"tokenizer.ggml.pre"}).get("tokenizer.ggml.pre") == "qwen4"
+
+
+def is_qwen4(path: Path) -> bool:
+    try:
+        stat = path.stat()
+        return _is_qwen4(path, stat.st_size, stat.st_mtime_ns)
+    except (OSError, GGUFParseError, ValueError):
+        return False
+
+
+@lru_cache(maxsize=128)
+def _ple_storage_bytes(path: Path, size: int, mtime_ns: int) -> int:
+    offsets, data_start = _tensor_directory(path)
+    start = offsets.get(QWEN4_PLE)
+    if start is None:
+        return 0
+    data_size = size - data_start
+    end = min((offset for offset in offsets.values() if offset > start), default=data_size)
+    return end - start if start < end <= data_size else 0
+
+
+def qwen4_ple_bytes(path: Path) -> int:
+    """Padded size of Qwen 4's host-side n-gram tensor, including in a separate numbered shard."""
+    if not is_qwen4(path):
+        return 0
+    try:
+        for shard in model_shards(path):
+            stat = shard.stat()
+            size = _ple_storage_bytes(shard, stat.st_size, stat.st_mtime_ns)
+            if size:
+                return size
+    except (OSError, GGUFParseError, ValueError):
+        pass
+    return 0
 
 
 _FINGERPRINTS: dict[tuple[str, int, int], str] = {}
