@@ -537,3 +537,16 @@ def test_status_reports_whether_a_model_change_is_running(live_app):
         assert status == 200 and body["transitioning"] is True and body["orphans"] == []
     finally:
         live.state.manager.transition_lock.release()
+
+
+def test_dashboard_html_is_reread_when_the_file_changes(tmp_path, monkeypatch):
+    page = tmp_path / "dashboard.html"
+    page.write_text("<p>old</p>", encoding="utf-8")
+    monkeypatch.setattr(app, "DASHBOARD_PATH", page)
+    monkeypatch.setattr(app, "_dashboard_cache", (0.0, ""))
+    assert app.dashboard_html() == "<p>old</p>"
+    page.write_text("<p>new</p>", encoding="utf-8")
+    os.utime(page, (time.time() + 5, time.time() + 5))
+    assert app.dashboard_html() == "<p>new</p>"
+    page.unlink()
+    assert app.dashboard_html() == "<p>new</p>"  # a missing file keeps the last copy instead of a blank page

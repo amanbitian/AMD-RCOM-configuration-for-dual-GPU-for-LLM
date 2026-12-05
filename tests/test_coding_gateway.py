@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 import pytest
 
 import app
+from dual_gpu_setup.context_telemetry import ContextTelemetry
 from dual_gpu_setup.config import LaneConfig, ModelConfig, load_config
 from dual_gpu_setup.lmstudio import RuntimeInfo
 from dual_gpu_setup.server import LlamaServerProcess
@@ -113,6 +114,37 @@ def test_invalid_grammar_is_rejected_before_calling_the_backend(gateway, monkeyp
                                    {"messages": [], "grammar": 123})
     backend.assert_not_called()
     assert store.count_runs() == 0
+
+
+def test_gateway_profiles_usage_and_keeps_context_metadata_off_the_wire(gateway, monkeypatch, tmp_path):
+    handler, store, _ = gateway
+    telemetry = ContextTelemetry(tmp_path / "context.sqlite3", enabled=True, thresholds=(70, 85, 95), retention_days=30)
+    handler.server.app_state.chat.context = telemetry
+    backend = Mock(return_value=io.BytesIO(json.dumps({
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 30000, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 4000}},
+        "timings": {"predicted_per_second": 42},
+    }).encode()))
+    monkeypatch.setattr(app.urlrequest, "urlopen", backend)
+    handler.headers = {"X-DGPU-Session": "context-check"}
+    try:
+        handler._proxy_openai_chat("/v1/r9700/developer/chat/completions", {
+            "messages": [{"role": "user", "content": "private verification text"}], "max_tokens": 4096,
+            "context_metadata": {"deferred_tool_tokens": 230, "compacted": True},
+        })
+        assert "context_metadata" not in json.loads(backend.call_args.args[0].data)
+        telemetry.pending.join()
+        item, = telemetry.query(session_id="context-check")
+        assert item["run_id"] == store.recent(1)[0]["id"]
+        assert item["pressure_threshold"] == 85
+        assert item["cached_tokens"] == 4000
+        assert item["reserve_shortfall"] == 1328
+        assert item["deferred_tool_tokens"] == 230
+        assert item["compaction_reported"]
+        assert item["timing"]["tokens_per_second"] == 42
+        assert "private verification text" not in json.dumps(item)
+    finally:
+        telemetry.close()
 
 
 def test_structured_output_validation_rules():

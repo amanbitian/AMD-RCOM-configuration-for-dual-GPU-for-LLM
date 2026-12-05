@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import datasafe
 from .osfilter import OS_NAMES
 
 FORMAT_VERSION = 1
@@ -32,6 +33,23 @@ RUN_SNAPSHOT_MIN_INTERVAL_S = 6 * 3600
 
 def _safe_os(name: str | None) -> str:
     return "".join(c for c in (name or "unknown").lower() if c.isalnum()) or "unknown"
+
+
+def _runs_missing_from(snapshot: Path, database: Path) -> set[str]:
+    """Training run ids in `snapshot` that `database` lacks (empty when either cannot be read)."""
+    if not snapshot.exists() or not database.exists():
+        return set()
+    try:
+        ids = []
+        for path in (snapshot, database):
+            connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+            try:
+                ids.append({r[0] for r in connection.execute("SELECT id FROM training_runs")})
+            finally:
+                connection.close()
+    except sqlite3.Error:
+        return set()
+    return ids[0] - ids[1]
 
 
 def _write_gzip_lines(target: Path, lines: list[dict[str, Any]]) -> None:
@@ -150,6 +168,12 @@ class ExchangeSync:
             return {"written": False, "reason": "exported recently"}
         self.own_dir.mkdir(parents=True, exist_ok=True)
         target = self.own_dir / f"training-{self.os_key}.sqlite3"
+        foreign = _runs_missing_from(target, self.training_db)
+        if foreign:
+            # the snapshot there came from a different (fuller) database of this OS, e.g. a service started on the
+            # wrong data folder: replacing it would take that history out of the exchange
+            return {"written": False, "reason": f"{target.name} holds {len(foreign)} training run(s) this database "
+                    "does not have; not overwritten (is this service using the right data folder?)"}
         partial = target.with_name(target.name + ".partial")
         free = shutil.disk_usage(self.own_dir).free
         if free < self.training_db.stat().st_size * 2:
@@ -228,6 +252,12 @@ class ExchangeSync:
                 if imported.get(key) == stamp:
                     continue
                 try:
+                    target = self.run_db if path.suffix == ".gz" else self.training_db
+                    # one verified backup before the first import from each other OS, kept forever
+                    safety = datasafe.backup_sqlite(target, self.data_dir / "backups", f"pre-exchange-import-{folder.name}")
+                    if safety.error:
+                        raise ValueError(f"not imported: the safety backup failed ({safety.error})")
+                    before = datasafe.table_counts(target)
                     if path.suffix == ".gz":
                         for table, n in self.import_runs_file(path).items():
                             totals[table] = totals.get(table, 0) + n
@@ -238,6 +268,9 @@ class ExchangeSync:
                             raise ValueError("; ".join(report.errors))
                         for table, n in report.rows.items():
                             totals[table] = totals.get(table, 0) + n
+                    lost = datasafe.verify_counts_not_lower(before, datasafe.table_counts(target))
+                    if lost:
+                        raise ValueError(f"row counts dropped during import: {lost}")
                     imported[key] = stamp
                 except Exception as exc:  # noqa: BLE001
                     errors.append({"file": key, "error": f"{type(exc).__name__}: {exc}"})
@@ -276,7 +309,7 @@ def import_runs_db(dest: Path | str, source: Path | str, default_os: str = "Wind
         return {"ok": False, "error": f"source database not found: {source}"}
     if dest.exists() and dest.resolve() == source.resolve():
         return {"ok": False, "error": "source and destination are the same file"}
-    connection = sqlite3.connect(dest, timeout=60, isolation_level=None)
+    connection = sqlite3.connect(dest, timeout=60, isolation_level=None, uri=True)
     connection.execute("PRAGMA foreign_keys = OFF")  # tool_events may point at projects/sessions imported in the same pass
     counts: dict[str, int] = {}
     try:
@@ -336,7 +369,7 @@ def import_usage_db(dest: Path | str, source: Path | str) -> dict[str, Any]:
     dest, source = Path(dest), Path(source)
     if not source.is_file() or not dest.is_file():
         return {"ok": False, "error": f"usage database not found: {source if not source.is_file() else dest}"}
-    connection = sqlite3.connect(dest, timeout=60, isolation_level=None)
+    connection = sqlite3.connect(dest, timeout=60, isolation_level=None, uri=True)
     try:
         connection.execute("ATTACH DATABASE ? AS src", (source.resolve().as_uri() + "?mode=ro",))
         if not connection.execute("SELECT 1 FROM src.sqlite_master WHERE type='table' AND name='project_usage'").fetchone():

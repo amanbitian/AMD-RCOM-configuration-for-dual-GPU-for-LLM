@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import logging
@@ -29,8 +30,9 @@ from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlparse
 
 from dual_gpu_setup.config import AppConfig, LaneConfig, ModelConfig, load_config
+from dual_gpu_setup.context_telemetry import ContextTelemetry, context_budget
 from dual_gpu_setup import settings as service_settings
-from dual_gpu_setup.lmstudio import lane_free_vram_gb, model_size_gb, resolve_model_path
+from dual_gpu_setup.lmstudio import is_primary_gguf, lane_free_vram_gb, model_runtime_config, model_size_gb, resolve_model_path
 from dual_gpu_setup.lmstudio_gpus import GpuSelectionError, get_selection, release, set_selection
 from dual_gpu_setup.orchestrator import (
     cache_types_from_args, ctx_for, estimate_kv_cache_gb, lane_capacity_gb, offloaded_weights_gb, resolve_context_window,
@@ -38,8 +40,8 @@ from dual_gpu_setup.orchestrator import (
 from dual_gpu_setup.hostos import get_host
 from dual_gpu_setup.host_info import default_config_name, detached_process_kwargs, os_info, os_log_line
 from dual_gpu_setup.scheduling.leases import LeaseError, LeaseStore
-from dual_gpu_setup.server import PLACEMENT_MIN_VRAM_FRACTION, LlamaServerProcess
-from dual_gpu_setup.gguf import fingerprint as gguf_fingerprint, has_embedded_mtp
+from dual_gpu_setup.server import PLACEMENT_MIN_VRAM_FRACTION, LlamaServerProcess, validate_model_files
+from dual_gpu_setup.gguf import fingerprint as gguf_fingerprint, is_qwen4, model_file_error, qwen4_ple_bytes
 from dual_gpu_setup.osfilter import normalize_os
 from dual_gpu_setup.reasoning import coding_request, model_reasoning
 from dual_gpu_setup import datasafe
@@ -885,6 +887,32 @@ class RunStore:
             ).rowcount
         return {"cutoff": cutoff, "deleted_runs": deleted_runs, "deleted_deployments": deleted_deployments}
 
+    @staticmethod
+    def _history_filter(
+        project_id: str | None,
+        workload_kind: str | None,
+        host_os: str | None,
+        status: str | None,
+        mode: str | None,
+        search: str | None,
+    ) -> tuple[str, list[str]]:
+        conditions: list[str] = []
+        params: list[str] = []
+        for column, value in (("project_id", project_id), ("workload_kind", workload_kind),
+                              ("origin_os", host_os), ("status", status), ("mode", mode)):
+            if value:
+                conditions.append(f"{column} = ?")
+                params.append(value)
+        if search and search.strip():
+            conditions.append(
+                "instr(lower(coalesce(model_name, '') || ' ' || id || ' ' || "
+                "coalesce((SELECT name FROM projects WHERE projects.id = runs.project_id), "
+                "CASE WHEN coalesce(project_id, '') = '' THEN 'Unassigned' ELSE 'Unknown project' END) || ' ' || "
+                "coalesce(agent_role, '')), lower(?)) > 0"
+            )
+            params.append(search.strip())
+        return (f" WHERE {' AND '.join(conditions)}" if conditions else ""), params
+
     def recent(
         self,
         limit: int = 50,
@@ -892,42 +920,25 @@ class RunStore:
         project_id: str | None = None,
         workload_kind: str | None = None,
         host_os: str | None = None,
+        *,
+        status: str | None = None,
+        mode: str | None = None,
+        search: str | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 500))
         offset = max(0, offset)
-        conditions: list[str] = []
-        params: list[Any] = []
-        if project_id:
-            conditions.append("project_id = ?")
-            params.append(project_id)
-        if workload_kind:
-            conditions.append("workload_kind = ?")
-            params.append(workload_kind)
-        if host_os:
-            conditions.append("origin_os = ?")
-            params.append(host_os)
-        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        where, params = self._history_filter(project_id, workload_kind, host_os, status, mode, search)
         with self.lock, self.connect() as connection:
             rows = connection.execute(
-                f"SELECT * FROM runs{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM runs{where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
         return [self._decode(row) for row in rows]
 
     def count_runs(self, project_id: str | None = None, workload_kind: str | None = None,
-                   host_os: str | None = None) -> int:
-        conditions: list[str] = []
-        params: list[Any] = []
-        if project_id:
-            conditions.append("project_id = ?")
-            params.append(project_id)
-        if workload_kind:
-            conditions.append("workload_kind = ?")
-            params.append(workload_kind)
-        if host_os:
-            conditions.append("origin_os = ?")
-            params.append(host_os)
-        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+                   host_os: str | None = None, *, status: str | None = None, mode: str | None = None,
+                   search: str | None = None) -> int:
+        where, params = self._history_filter(project_id, workload_kind, host_os, status, mode, search)
         with self.lock, self.connect() as connection:
             return int(connection.execute(f"SELECT COUNT(*) FROM runs{where}", params).fetchone()[0])
 
@@ -1828,14 +1839,6 @@ class DeploymentManager:
         return roots
 
     @staticmethod
-    def _is_primary_gguf(path: Path) -> bool:
-        name = path.name.lower()
-        if not name.endswith(".gguf") or "mmproj" in name:
-            return False
-        shard = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", name)
-        return shard is None or shard.group(1) == "00001"
-
-    @staticmethod
     def _model_identity(path: Path, root: Path) -> tuple[str, str, str]:
         relative = path.relative_to(root)
         repository = relative.parent.name or path.parent.name
@@ -1882,7 +1885,7 @@ class DeploymentManager:
             except OSError:
                 continue
             for path in paths:
-                if not self._is_primary_gguf(path):
+                if not is_primary_gguf(path) or model_file_error(path):
                     continue
                 try:
                     canonical = os.path.normcase(str(path.resolve()))
@@ -1936,7 +1939,7 @@ class DeploymentManager:
             "publisher": publisher,
             "source": source,
             "path": str(path),
-            "exists": path.exists(),
+            "exists": model_file_error(path) is None,
             "size_gb": model_size_gb(self.config, model),
             "multi_gpu": model.multi_gpu,
             "pin_lane": model.pin_lane or None,
@@ -2346,7 +2349,9 @@ class DeploymentManager:
                 continue  # the OS does not report it (Linux, or an unmatched adapter)
             resident = sum(per_adapter.get(luid, 0.0) for luid in luids)
             handle.resident_gb = round(resident, 2)
-            expected = model_size_gb(self.config, handle.model) * PLACEMENT_MIN_VRAM_FRACTION
+            path = getattr(handle.process, "model_path", None)
+            host_weights = qwen4_ple_bytes(path) / 1024**3 if path is not None else 0.0
+            expected = (model_size_gb(self.config, handle.model) - host_weights) * PLACEMENT_MIN_VRAM_FRACTION
             if resident >= expected or handle.busy:
                 continue
             handle.evictions += 1
@@ -2408,7 +2413,13 @@ class DeploymentManager:
         source = self._model(str(raw.get("model", "")))
         # A draft model shares the lane's VRAM, so include it in the footprint the
         # auto-sizer leaves headroom against (explicit context_window still wins).
-        footprint_gb = model_size_gb(self.config, source) + self._draft_footprint_gb(source)
+        path = resolve_model_path(self.config, source)
+        try:
+            validate_model_files(self.config, source, path)
+        except RuntimeError as exc:
+            raise AppError(str(exc)) from exc
+        footprint_gb = (model_size_gb(self.config, source) + self._draft_footprint_gb(source)
+                        - qwen4_ple_bytes(path) / 1024**3)
         context = int(raw.get("context_window") or source.ctx_size or ctx_for(self.config, footprint_gb, lane_vram_gb))
         if context < 256:
             raise AppError("Context window must be at least 256 tokens.")
@@ -2438,28 +2449,12 @@ class DeploymentManager:
         effort = str(raw.get("reasoning_effort", source.reasoning_effort))
         if raw.get("workload_kind") == "coding_agent":
             budget, reasoning_mode = -1, "auto"
-            capabilities = model_reasoning(resolve_model_path(self.config, source))
+            capabilities = model_reasoning(path)
             if effort not in capabilities["efforts"]:
                 raise AppError(f"Unsupported reasoning effort '{effort}'. Available: {', '.join(capabilities['efforts'])}.")
         tensor_split = str(raw.get("tensor_split") or source.tensor_split)
         model = replace(source, ctx_size=context, reasoning_budget=budget,
                         reasoning_mode=reasoning_mode, reasoning_effort=effort, tensor_split=tensor_split)
-        path = resolve_model_path(self.config, model)
-        if not path.exists():
-            raise AppError(f"Model file does not exist: {path}")
-        if "draft-mtp" in {part.strip() for part in model.spec_type.split(",")}:
-            try:
-                embedded_mtp = has_embedded_mtp(path)
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise AppError(f"Could not inspect model for embedded MTP tensors: {exc}") from exc
-            if not embedded_mtp:
-                raise AppError(
-                    f"Model '{model.name}' enables draft-mtp but its GGUF contains no nextn tensors."
-                )
-        if model.draft_model:
-            draft_path = resolve_model_path(self.config, replace(model, path=model.draft_model))
-            if not draft_path.exists():
-                raise AppError(f"Draft model file does not exist: {draft_path}")
         return model, context
 
     def _draft_footprint_gb(self, model: ModelConfig) -> float:
@@ -2467,7 +2462,8 @@ class DeploymentManager:
             return 0.0
         # size_gb=0 forces an actual file measurement of the DRAFT; without it model_size_gb
         # would return the target model's configured size_gb (replace keeps that field).
-        return model_size_gb(self.config, replace(model, path=model.draft_model, size_gb=0.0))
+        draft = replace(model, path=model.draft_model, size_gb=0.0)
+        return model_size_gb(self.config, replace(draft, path=str(resolve_model_path(self.config, draft, draft=True))))
 
     def _requested_model_names_by_lane(self) -> dict[str, str]:
         """Map lane key -> the exact model string the caller last asked for on that lane.
@@ -2548,23 +2544,28 @@ class DeploymentManager:
         lane_label = "+".join(lane.key for lane in lanes)
         draft_note = f" + {draft_gb:.2f} GB draft model" if draft_gb else ""
         path = resolve_model_path(self.config, model)
-        lane_args = [arg for lane in lanes for arg in getattr(lane, "extra_args", [])]
+        if is_qwen4(path):
+            try:
+                model_runtime_config(self.config, lanes[0].backend, path, multi=len(lanes) > 1)
+            except RuntimeError as exc:
+                raise AppError(str(exc)) from exc
+        lane_args = getattr(lanes[0], "extra_args", []) if len(lanes) == 1 else []
         # weights kept on the CPU (--cpu-moe / --n-cpu-moe / -ngl) do not take VRAM
-        offloaded = offloaded_weights_gb(path, size, model.extra_args, lane_args, gpu_layers=model.gpu_layers)
+        offloaded = offloaded_weights_gb(path, size, lane_args, model.extra_args, gpu_layers=model.gpu_layers)
         if offloaded:
-            draft_note += f" - {offloaded:.2f} GB held in system RAM"
+            draft_note += f" - {offloaded:.2f} GB outside GPU memory"
         weights = size - offloaded + draft_gb
         if weights > capacity:
             raise AppError(
                 f"{model.name} ({size:.2f} GB{draft_note}) needs {weights:.2f} GB but {lane_label} "
                 f"has a safe model-file budget of {capacity:.2f} GB. Choose another GPU/model or multi-GPU mode."
             )
-        kv_gb, _note = kv_estimate(path, model.ctx_size, model.extra_args, lane_args)
+        kv_gb, _note = kv_estimate(path, model.ctx_size, lane_args, model.extra_args)
         if kv_gb is None:
             return
         draft_kv_gb = 0.0
         if model.draft_model:
-            draft_path = resolve_model_path(self.config, replace(model, path=model.draft_model))
+            draft_path = resolve_model_path(self.config, replace(model, path=model.draft_model), draft=True)
             draft_kv_est, _ = estimate_kv_cache_gb(draft_path, model.ctx_size)
             draft_kv_gb = draft_kv_est or 0.0
         total = weights + kv_gb + draft_kv_gb
@@ -2835,9 +2836,9 @@ class DeploymentManager:
         largest-lane-first device order LlamaServerProcess.for_multi_gpu launches with."""
         model = spec["model"]
         path = resolve_model_path(self.config, model)
-        lane_args = [arg for lane in spec["lanes"] for arg in getattr(lane, "extra_args", [])]
-        kv_gb, _note = kv_estimate(path, spec["context"], model.extra_args, lane_args)
-        offloaded = offloaded_weights_gb(path, model_size_gb(self.config, model), model.extra_args, lane_args,
+        lane_args = getattr(spec["lanes"][0], "extra_args", []) if not spec["multi"] else []
+        kv_gb, _note = kv_estimate(path, spec["context"], lane_args, model.extra_args)
+        offloaded = offloaded_weights_gb(path, model_size_gb(self.config, model), lane_args, model.extra_args,
                                          gpu_layers=model.gpu_layers)
         total = (model_size_gb(self.config, model) - offloaded + self._draft_footprint_gb(model)
                  + (kv_gb or 0.0) + self.config.policy.vram_headroom_gb)
@@ -3102,12 +3103,40 @@ class DeploymentManager:
 
 class ChatService:
     def __init__(self, manager: DeploymentManager, store: RunStore,
-                 history: "ChatHistoryStore | None" = None, usage: "UsageLedger | None" = None):
+                 history: "ChatHistoryStore | None" = None, usage: "UsageLedger | None" = None,
+                 context: ContextTelemetry | None = None):
         self.manager = manager
         self.store = store
         self.history = history or ChatHistoryStore(Path(), enabled=False)
         self.usage = usage or UsageLedger(Path(), enabled=False)
+        self.context = context
+        self.context_os = os_info().get("system") if context else None
         self._client_output_lock = threading.Lock()
+
+    @staticmethod
+    def _context_instance(handle: ServerHandle) -> str:
+        return f"{handle.process.base_url}/{getattr(getattr(handle.process, 'proc', None), 'pid', '-')}"
+
+    def _record_context(self, handle, run_id, payload, metadata, result, *, project_id=None,
+                        session_id=None, client_id=None):
+        context = getattr(self, "context", None)
+        if context is None or not context.enabled:
+            return
+        process = handle.process
+        identity = {
+            "run_id": run_id, "instance_id": self._context_instance(handle), "target": handle.target,
+            "model": handle.model.name, "lane_keys": [lane.key for lane in handle.lanes],
+            "configured_context": process.ctx_size, "slot_id": payload.get("id_slot"),
+            "project_id": project_id, "session_id": session_id,
+            "client_ref": hashlib.sha256(client_id.encode()).hexdigest()[:16] if client_id else None,
+            "origin_os": self.context_os, "created_at": utc_now(),
+        }
+        context.enqueue(identity, process, payload, metadata, result)
+        usage = result.get("usage") or {}
+        reserve = payload.get("max_completion_tokens", payload.get("max_tokens", payload.get("n_predict")))
+        result["context"] = {**context_budget(process.ctx_size, usage.get("input_tokens"),
+                                             usage.get("cached_input_tokens"), reserve, context.thresholds),
+                             "capacity_source": "configured_instance"}
 
     def _coding_request(self, handle: ServerHandle, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         policy = self.manager.config.policy
@@ -3391,6 +3420,8 @@ class ChatService:
                 "reasoning": reasoning_settings,
             }
             self.store.finish_run(run_id, final)
+            self._record_context(handle, run_id, request_payload, payload.get("context_metadata"), final,
+                                 project_id=project_id, session_id=agent_session_id, client_id=client["id"] if client else None)
             self.store.save_samples(run_id, samples, started)
             if self.history.enabled and payload.get("store_history") is not False:
                 self.history.enqueue({
@@ -3477,6 +3508,8 @@ class ChatService:
             "error_text": final.get("error_text"),
             "host_os": os_info(),
         }
+        if "context" in final:
+            record["context"] = final["context"]
         output_path = Path(client["output_path"]).expanduser()
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3737,8 +3770,12 @@ class ApplicationState:
         )
         self.history = ChatHistoryStore(history_path, enabled=self.config.project.store_chat_history)
         self.usage = UsageLedger(data_dir / "project_usage.sqlite3")
+        self.context = ContextTelemetry(data_dir / "context_telemetry.sqlite3",
+                                        enabled=self.config.project.context_telemetry,
+                                        thresholds=self.config.project.context_pressure_thresholds,
+                                        retention_days=self.config.project.context_retention_days)
         self.manager = DeploymentManager(self.config, data_dir, self.store)
-        self.chat = ChatService(self.manager, self.store, self.history, self.usage)
+        self.chat = ChatService(self.manager, self.store, self.history, self.usage, self.context)
         training_db = data_dir / "training.sqlite3"
         self.training = TrainingStore(training_db)
         self.leases = LeaseStore(training_db)
@@ -3880,8 +3917,20 @@ class ApplicationState:
 
     def close(self) -> None:
         """Flush and stop the background usage/history writers (connections + threads)."""
+        self.context.close()
         self.usage.close()
         self.history.close()
+
+    def context_status(self):
+        if not self.context.enabled:
+            return []
+        with self.manager.lock:
+            handles = list(self.manager.handles.values())
+        return [{"instance_id": self.chat._context_instance(handle), "target": handle.target,
+                 "model": handle.model.name, "lane_keys": [lane.key for lane in handle.lanes],
+                 "configured_context": handle.process.ctx_size,
+                 "slots": self.context.adapter.slots(handle.process)}
+                for handle in handles]
 
     def stop_telemetry(self) -> None:
         self.hardware.stop()
@@ -4223,7 +4272,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
         if path == "/":
-            self._send_bytes(HTTPStatus.OK, HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_bytes(HTTPStatus.OK, dashboard_html().encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/api/bootstrap":
             self._send_json(HTTPStatus.OK, self.server.app_state.bootstrap())
@@ -4277,6 +4326,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                 f"dashboard:{project_id}:{workload_kind}:{start_date}:{end_date}:{host_os}", 5.0,
                 lambda: state.store.dashboard(project_id, workload_kind, start_date, end_date, host_os)))
             return
+        if path == "/api/context":
+            arg = lambda key: (query.get(key) or [None])[0]
+            try:
+                limit = int(arg("limit") or 120)
+                origin_os = normalize_os(arg("os"))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            state = self.server.app_state
+            telemetry = state.context
+            run_id = arg("run_id")
+            samples = telemetry.query(limit=limit, project_id=arg("project_id"), session_id=arg("session_id"),
+                                      origin_os=origin_os, run_id=run_id) if telemetry.enabled else []
+            self._send_json(HTTPStatus.OK, {"enabled": telemetry.enabled, "thresholds": telemetry.thresholds,
+                                          "dropped": telemetry.dropped, "errors": telemetry.errors, "samples": samples,
+                                          "instances": [] if run_id else self._cached("context-slots", 5, state.context_status)})
+            return
         if path == "/api/usage":
             start_date = (query.get("start_date") or [None])[0]
             end_date = (query.get("end_date") or [None])[0]
@@ -4313,12 +4379,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             project_id = (query.get("project_id") or [None])[0]
             workload_kind = (query.get("workload_kind") or [None])[0]
+            filters = {name: (query.get(name) or [None])[0] for name in ("status", "mode", "search")}
             store = self.server.app_state.store
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "runs": store.recent(limit, offset, project_id, workload_kind, host_os),
-                    "total": store.count_runs(project_id, workload_kind, host_os),
+                    "runs": store.recent(limit, offset, project_id, workload_kind, host_os, **filters),
+                    "total": store.count_runs(project_id, workload_kind, host_os, **filters),
                     "limit": max(1, min(limit, 500)),
                     "offset": max(0, offset),
                 },
@@ -4790,6 +4857,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         project_id, client = self._resolve_project()
         suffix = "/infill" if infill else "/v1/completions"
         request_payload = dict(payload)
+        context_metadata = request_payload.pop("context_metadata", None)
         request_payload["model"] = handle.model.name
         stream = bool(request_payload.get("stream"))
         history_on = (
@@ -4900,6 +4968,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             timing["concurrent_requests_at_start"] = concurrent_at_start
             samples = state.chat._sample_window(started, baseline)
             resources = ChatService._resource_summary(samples, target)
+            if status == "completed":
+                state.chat._record_context(
+                    handle, run_id, request_payload, context_metadata,
+                    {"usage": usage, "timing": timing, "resources": resources},
+                    project_id=project_id, session_id=self.headers.get("X-DGPU-Session"),
+                    client_id=client["id"] if client else None,
+                )
             state.chat.usage.record(
                 project_id, connection_type, usage.get("input_tokens"), usage.get("output_tokens")
             )
@@ -4949,6 +5024,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         connection_type = self.headers.get("X-DGPU-Connection-Type") or "coding_agent"
 
         request_payload = dict(payload)
+        context_metadata = request_payload.pop("context_metadata", None)
         request_payload["model"] = handle.model.name
         request_payload, reasoning_settings = state.chat._coding_request(handle, request_payload)
         stream = bool(request_payload.get("stream"))
@@ -5001,6 +5077,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     "lanes": [asdict(lane) for lane in handle.lanes],
                     "runtime": handle.runtime(),
                     "reasoning": reasoning_settings,
+                    "inference_settings": getattr(handle.process, "benchmark_settings", None),
                 },
                 "client_id": client["id"] if client else None,
                 "task_label": task_label,
@@ -5169,6 +5246,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "reasoning": reasoning_settings,
             }
             state.store.finish_run(run_id, final)
+            state.chat._record_context(handle, run_id, request_payload, context_metadata, final,
+                                       project_id=project_id, session_id=session_id,
+                                       client_id=client["id"] if client else None)
             state.store.save_samples(run_id, samples, started)
             if history_on:
                 # Full content lives only here, in the separate archive -- never in the
@@ -5405,7 +5485,24 @@ $('prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.met
 
 # Keep the browser application in a standalone file so its layout can evolve
 # independently while app.py remains the single command used to run the system.
-HTML = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
+DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
+_dashboard_cache: tuple[float, str] = (0.0, "")
+
+
+def dashboard_html() -> str:
+    """dashboard.html, read again whenever the file changes, so a UI edit shows on the next page load
+    without restarting the service (a restart can cost a running training job its lease)."""
+    global _dashboard_cache
+    try:
+        mtime = DASHBOARD_PATH.stat().st_mtime
+        if mtime != _dashboard_cache[0]:
+            _dashboard_cache = (mtime, DASHBOARD_PATH.read_text(encoding="utf-8"))
+    except OSError:
+        pass  # keep serving the last copy that was read
+    return _dashboard_cache[1]
+
+
+HTML = dashboard_html()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -5436,7 +5533,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Use '*' only on a trusted LAN."
         ),
     )
-    parser.add_argument("--data-dir", default="./chat_runs", help="Directory for SQLite data and server logs.")
+    parser.add_argument("--data-dir", default=None,
+                        help="Directory for SQLite data and server logs. Default: [project] data_dir from the config "
+                             "file, else ./chat_runs next to it.")
     parser.add_argument("--no-browser", action="store_true", help="Do not open the UI in the default browser.")
     parser.add_argument("--check", action="store_true", help="Validate configuration and storage, then exit.")
     parser.add_argument(
@@ -5496,9 +5595,20 @@ def main() -> int:
     if args.replace_pid is not None and not wait_for_exit(args.replace_pid):
         print(f"WARNING: process {args.replace_pid} is still running; starting anyway.")
     config_path = Path(args.config).expanduser().resolve()
-    data_dir = Path(args.data_dir).expanduser()
+    from_config = args.data_dir is None and datasafe.configured_data_dir(config_path)
+    data_dir = Path(args.data_dir or from_config or "./chat_runs").expanduser()
     if not data_dir.is_absolute():
         data_dir = (config_path.parent / data_dir).resolve()
+    if from_config and not data_dir.is_dir():
+        # a shared store that is missing usually means its disk is not mounted: never start a second, empty store
+        print(f"ERROR: the data folder set in {config_path} ([project] data_dir) does not exist: {data_dir}\n"
+              "Mount the disk that holds it (or create the folder to start a new store), then start again.")
+        return 2
+    misplaced = datasafe.misplaced_data_dir(data_dir)
+    if misplaced is not None:
+        print(f"ERROR: --data-dir {data_dir} holds no history, but {misplaced} does. Starting here would show an empty\n"
+              f"dashboard and record new runs apart from the old ones. Start with --data-dir {misplaced}.")
+        return 2
     if args.prune_older_than_days is not None and not args.confirm_delete:
         print("Refusing --prune-older-than-days without --confirm-delete: it permanently deletes run history.")
         return 2
@@ -5551,11 +5661,16 @@ def main() -> int:
     setup_service_logging(data_dir)
     state = ApplicationState(config_path, data_dir)
     state.backups = backups
-    if args.exchange_dir:
+    exchange_dir = args.exchange_dir or state.config.project.exchange_dir
+    if exchange_dir:
         from dual_gpu_setup.exchange import ExchangeSync
         from dual_gpu_setup.training.merge import merge_training_db
 
-        state.exchange = ExchangeSync(Path(args.exchange_dir).expanduser(), state.host_os, data_dir, state.store.path,
+        exchange_path = Path(exchange_dir).expanduser()
+        if not exchange_path.is_absolute():  # from the config file: relative to that file, like data_dir
+            exchange_path = (config_path.parent / exchange_path).resolve()
+        print(f"Sharing history with the other OS through {exchange_path}", flush=True)
+        state.exchange = ExchangeSync(exchange_path, state.host_os, data_dir, state.store.path,
                                       data_dir / "training.sqlite3", merge_training=merge_training_db)
     if args.prune_older_than_days is not None:
         result = state.store.prune_older_than(args.prune_older_than_days)
@@ -5566,8 +5681,7 @@ def main() -> int:
     if args.check:
         print(json.dumps({"status": "ok", "config": str(config_path), "data_dir": str(data_dir)}, indent=2))
         state.manager.shutdown()
-        state.history.close()
-        state.usage.close()
+        state.close()
         return 0
 
     if args.host not in LOOPBACK_HOSTS:
@@ -5616,8 +5730,7 @@ def main() -> int:
     finally:
         state.stop_telemetry()
         state.manager.shutdown()
-        state.history.close()  # flush any queued conversation records
-        state.usage.close()
+        state.close()
         server.server_close()
     return 0
 

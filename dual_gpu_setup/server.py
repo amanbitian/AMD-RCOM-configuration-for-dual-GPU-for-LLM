@@ -12,12 +12,14 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 from dual_gpu_setup.config import AppConfig, LaneConfig, ModelConfig
+from dual_gpu_setup.gguf import GGUFParseError, fingerprint, has_embedded_mtp, is_qwen4, model_file_error, model_shards, qwen4_ple_bytes
 from dual_gpu_setup.hostos import get_host
 from dual_gpu_setup.host_info import os_log_line
 from dual_gpu_setup.lmstudio import (
     RuntimeInfo,
     backend_env,
-    multi_gpu_config,
+    model_runtime_config,
+    model_bytes,
     resolve_device,
     resolve_model_path,
     runtime_dir,
@@ -29,6 +31,39 @@ from dual_gpu_setup.lmstudio import (
 # running build lacks the old spelling and has the new one, so either build accepts the same config.
 RENAMED_FLAGS: dict[str, list[str]] = {"--no-mmap": ["--load-mode", "none"]}
 
+# Only publish inference tuning switches. Arbitrary extra_args can contain credentials.
+_TUNING_VALUE_FLAGS = frozenset("""
+    --gpu-layers -ngl --ctx-size -c --parallel -np --flash-attn -fa --cache-reuse
+    --cache-type-k -ctk --cache-type-v -ctv --cache-ram -cram --load-mode -lm
+    --lazy-mode -lzm --batch-size -b --ubatch-size -ub --threads -t --threads-batch -tb
+    --split-mode -sm --tensor-split -ts --main-gpu -mg --fit -fit --n-cpu-moe
+    --reasoning --reasoning-budget --reasoning-format --spec-type
+    --spec-draft-n-max --draft-max --spec-draft-n-min --draft-min
+    --spec-draft-p-min --draft-p-min --spec-draft-ngl --gpu-layers-draft
+    --spec-draft-device --device-draft
+""".split())
+_TUNING_SWITCHES = {"--no-mmap", "--mmap", "--kv-unified", "--no-kv-offload", "--cpu-moe", "--no-mmproj", "--jinja"}
+_DRAFT_FILE_FLAGS = {"--spec-draft-model", "--model-draft"}
+
+
+def _benchmark_settings(args: list[str], backend: str, model_path: Path) -> dict[str, Any]:
+    args = iter(args[1:])
+    options, draft = [], []
+    for arg in args:
+        flag, separator, value = arg.partition("=")
+        if flag in _TUNING_SWITCHES:
+            options.append(arg)
+        elif flag in _TUNING_VALUE_FLAGS | _DRAFT_FILE_FLAGS:
+            value = value if separator else next(args, "")
+            if flag in _DRAFT_FILE_FLAGS:
+                draft = [fingerprint(path) for path in model_shards(Path(value))]
+            else:
+                options.extend([flag, value])
+    return {
+        "backend": backend, "launch_options": options, "draft_fingerprints": draft,
+        "model_fingerprints": [fingerprint(path) for path in model_shards(model_path)],
+    }
+
 
 def compat_args(runtime: RuntimeInfo, args: list[str]) -> list[str]:
     out: list[str] = []
@@ -39,6 +74,23 @@ def compat_args(runtime: RuntimeInfo, args: list[str]) -> list[str]:
         else:
             out.append(arg)
     return out
+
+
+def validate_model_files(config: AppConfig, model: ModelConfig, path: Path) -> None:
+    if error := model_file_error(path):
+        raise RuntimeError(error)
+    mtp_path = path
+    if model.draft_model:
+        mtp_path = resolve_model_path(config, replace(model, path=model.draft_model), draft=True)
+        if error := model_file_error(mtp_path):
+            raise RuntimeError(f"Draft model: {error}")
+    if "draft-mtp" in {part.strip() for part in model.spec_type.split(",")}:
+        try:
+            has_mtp = has_embedded_mtp(mtp_path)
+        except (OSError, GGUFParseError, ValueError) as exc:
+            raise RuntimeError(f"Could not inspect MTP tensors in {mtp_path}: {exc}") from exc
+        if not has_mtp:
+            raise RuntimeError(f"Model '{model.name}' enables draft-mtp but {mtp_path.name} contains no nextn tensors.")
 
 
 def _port_is_free(port: int, host: str = "127.0.0.1") -> bool:
@@ -147,6 +199,7 @@ class LlamaServerProcess:
     log_path: Path | None = None
     _log_handle: object | None = None
     _runtime: RuntimeInfo | None = None
+    benchmark_settings: dict[str, Any] | None = None
 
     @property
     def base_url(self) -> str:
@@ -168,6 +221,7 @@ class LlamaServerProcess:
         ctx_size: int,
         run_dir: Path,
     ) -> "LlamaServerProcess":
+        config = model_runtime_config(config, lane.backend, model_path)
         device = resolve_device(config, lane)
         device, extra_env = isolated_device(config, lane.backend, device)
         return cls(
@@ -194,7 +248,6 @@ class LlamaServerProcess:
         ctx_size: int,
         run_dir: Path,
     ) -> "LlamaServerProcess":
-        config = multi_gpu_config(config)
         ordered = sorted(lanes, key=lambda item: item.vram_gb, reverse=True)
         backend = ordered[0].backend
         mismatched = [lane.key for lane in ordered if lane.backend != backend]
@@ -203,6 +256,7 @@ class LlamaServerProcess:
                 "Multi-GPU models require the same backend on every lane. "
                 f"Expected '{backend}', found mismatches on: {', '.join(mismatched)}"
             )
+        config = model_runtime_config(config, backend, model_path, multi=True)
         device = ",".join(resolve_device(config, lane) for lane in ordered)
         return cls(
             config=config,
@@ -301,6 +355,8 @@ class LlamaServerProcess:
             args.extend(["--threads", str(self.model.threads), "--threads-batch", str(self.model.threads)])
         args.extend(self._draft_args(policy))
         extra = compat_args(runtime, [*(self.lane_extra_args or []), *self.model.extra_args])
+        if is_qwen4(self.model_path) and "," in self.device and not {"--split-mode", "-sm"} & set(extra):
+            args.extend(["--split-mode", "layer"])
         if runtime.supports("--fit") and not {"--fit", "-fit"} & set(extra):
             # Newer builds re-size any setting left unset to fit free memory. This repo sizes
             # context and offload itself (capacity check + placement verification), so keep it off.
@@ -316,11 +372,15 @@ class LlamaServerProcess:
         Flags a model's extra_args already set win; builds that lack a flag get nothing."""
         policy = self.config.policy
         args: list[str] = []
-        if policy.load_mode != "auto" and not {"--load-mode", "-lm", "--no-mmap", "--mmap"} & set(extra):
+        ple = qwen4_ple_bytes(self.model_path)
+        load_mode = "mmap" if ple else policy.load_mode
+        if load_mode != "auto" and not {"--load-mode", "-lm", "--no-mmap", "--mmap"} & set(extra):
             if runtime.supports("--load-mode"):
-                args.extend(["--load-mode", policy.load_mode])
-            elif policy.load_mode == "none" and runtime.supports("--no-mmap"):
+                args.extend(["--load-mode", load_mode])
+            elif load_mode == "none" and runtime.supports("--no-mmap"):
                 args.append("--no-mmap")
+        if ple and runtime.supports("--lazy-mode") and not {"--lazy-mode", "-lzm"} & set(extra):
+            args.extend(["--lazy-mode", "on"])
         if runtime.supports("--cache-ram") and not {"--cache-ram", "-cram"} & set(extra):
             args.extend(["--cache-ram", str(policy.cache_ram_mib)])
         return args
@@ -346,7 +406,7 @@ class LlamaServerProcess:
                 )
             args.extend(["--spec-type", spec_type])
         if self.model.draft_model:
-            draft_path = resolve_model_path(self.config, replace(self.model, path=self.model.draft_model))
+            draft_path = resolve_model_path(self.config, replace(self.model, path=self.model.draft_model), draft=True)
             draft_layers = (
                 self.model.draft_gpu_layers
                 if self.model.draft_gpu_layers is not None else policy.gpu_layers
@@ -365,6 +425,7 @@ class LlamaServerProcess:
         return args
 
     def start(self) -> None:
+        validate_model_files(self.config, self.model, self.model_path)
         if self.config.policy.kill_busy_ports:
             self.kill_orphan_on_port(self.port)
         elif not _port_is_free(self.port):
@@ -375,6 +436,7 @@ class LlamaServerProcess:
         safe_name = self.model.name.replace(" ", "_").replace("/", "_")
         self.log_path = log_dir / f"{safe_name}.server.log"
         args = self.build_command()
+        self.benchmark_settings = _benchmark_settings(args, self.backend, self.model_path)
         self._log_handle = open(self.log_path, "a", encoding="utf-8", errors="replace")
         self._log_handle.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} :: {' '.join(args)} ===\n")
         self._log_handle.write(f"host_os={os_log_line()}\n")
@@ -432,7 +494,10 @@ class LlamaServerProcess:
         except Exception as exc:  # fail closed: an unverifiable placement is not a ready lane
             self.stop()
             raise RuntimeError(f"placement check could not read GPU memory for {self.model.name}: {exc}") from exc
-        error = placement_error(float(metrics.get("dedicated_gb", 0.0)), self.model_path.stat().st_size, self.device)
+        expected_bytes = self.model_path.stat().st_size
+        if is_qwen4(self.model_path):
+            expected_bytes = model_bytes(self.config, self.model) - qwen4_ple_bytes(self.model_path)
+        error = placement_error(float(metrics.get("dedicated_gb", 0.0)), expected_bytes, self.device)
         if error:
             self.stop()
             raise RuntimeError(f"{self.model.name}: {error}: {self.log_path}")

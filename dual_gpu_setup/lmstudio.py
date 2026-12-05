@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from dual_gpu_setup.config import AppConfig, LaneConfig, ModelConfig
+from dual_gpu_setup.gguf import SHARD_RE, is_qwen4, model_file_error, model_shards
 from dual_gpu_setup.hostos import get_host
 
 BACKEND_SPECS = {
@@ -18,9 +19,9 @@ BACKEND_SPECS = {
     "vulkan": {"dir_re": r"llama\.cpp-(?:win|linux)-x86_64-vulkan-", "vendor_hint": "vulkan", "prefix": "Vulkan"},
 }
 
-SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 VERSION_RE = re.compile(r"version:\s*(\S+)\s*\(build\s*(\d+),\s*commit\s*([0-9a-fA-F]+)\)")
 FLAG_RE = re.compile(r"(?<![\w-])--[a-z0-9][a-z0-9-]*")
+QWEN4_FIRST_UPSTREAM_BUILD = 12969
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +82,28 @@ def multi_gpu_config(config: AppConfig) -> AppConfig:
     if config.discovery.multi_gpu_runtime != "lmstudio" or not config.discovery.backend_server_binaries:
         return config
     return replace(config, discovery=replace(config.discovery, backend_server_binaries={}))
+
+
+def model_runtime_config(config: AppConfig, backend: str, path: Path, *, multi: bool = False) -> AppConfig:
+    """Keep the configured runtime preference, with a Qwen 4 fallback for older upstream builds."""
+    preferred = multi_gpu_config(config) if multi else config
+    if not is_qwen4(path):
+        return preferred
+    bundled = replace(config, discovery=replace(config.discovery, backend_server_binaries={}))
+    for candidate in (preferred, bundled if preferred is config else config):
+        try:
+            info = runtime_info(candidate, backend)
+        except SystemExit:
+            continue
+        # LM Studio and custom builds can report a local build number (e.g. 1).
+        # Check their required launch capabilities and let the loader check the GGUF.
+        old_upstream = info.build is not None and 1000 <= info.build < QWEN4_FIRST_UPSTREAM_BUILD
+        if not old_upstream and info.supports("--lazy-mode") and info.supports("--load-mode"):
+            return candidate
+    raise RuntimeError(
+        f"Qwen 4 needs a compatible {backend} runtime such as llama.cpp b{QWEN4_FIRST_UPSTREAM_BUILD}+ "
+        "or an LM Studio runtime with Qwen 4 support."
+    )
 
 
 def runtime_dir(config: AppConfig, backend: str) -> Path:
@@ -309,12 +332,26 @@ def models_root(config: AppConfig) -> Path:
     return Path(config.discovery.lmstudio_home) / "models"
 
 
-def resolve_model_path(config: AppConfig, model: ModelConfig) -> Path:
+def is_primary_gguf(path: Path) -> bool:
+    name = path.name.lower()
+    if (path.suffix.lower() != ".gguf" or "mmproj" in name
+            or name.startswith(("mtp-", "ple-")) or path.parent.name.lower() in {"mtp", "engram"}):
+        return False
+    shard = SHARD_RE.search(name)
+    return shard is None or shard[1] == "00001"
+
+
+def resolve_model_path(config: AppConfig, model: ModelConfig, *, draft: bool = False) -> Path:
+    # A draft may itself be an MTP sidecar, so only the primary model filters those out.
+    def valid_match(path: Path) -> bool:
+        match = path.suffix.lower() == ".gguf" and "mmproj" not in path.name.lower() if draft else is_primary_gguf(path)
+        return match and model_file_error(path) is None
+
     raw_path = Path(os.path.expandvars(os.path.expanduser(model.path)))
     if raw_path.is_absolute():
         if any(char in model.path for char in "*?["):
             matches = sorted(raw_path.parent.glob(raw_path.name))
-            matches = [path for path in matches if "mmproj" not in path.name.lower()]
+            matches = [path for path in matches if valid_match(path)]
             if matches:
                 return max(matches, key=lambda path: path.stat().st_size)
         return raw_path
@@ -322,7 +359,7 @@ def resolve_model_path(config: AppConfig, model: ModelConfig) -> Path:
     root = models_root(config)
     if any(char in model.path for char in "*?["):
         matches = sorted(root.glob(model.path))
-        matches = [path for path in matches if "mmproj" not in path.name.lower()]
+        matches = [path for path in matches if valid_match(path)]
         if matches:
             return max(matches, key=lambda path: path.stat().st_size)
         return root / model.path
@@ -331,14 +368,9 @@ def resolve_model_path(config: AppConfig, model: ModelConfig) -> Path:
 
 def model_bytes(config: AppConfig, model: ModelConfig) -> int:
     path = resolve_model_path(config, model)
-    if not path.exists():
+    if model_file_error(path):
         return 0
-    match = SHARD_RE.search(path.name)
-    if not match:
-        return path.stat().st_size
-    stem = path.name[: match.start()]
-    total = match.group(2)
-    return sum(candidate.stat().st_size for candidate in path.parent.glob(f"{stem}-*-of-{total}.gguf"))
+    return sum(shard.stat().st_size for shard in model_shards(path))
 
 
 def model_size_gb(config: AppConfig, model: ModelConfig) -> float:

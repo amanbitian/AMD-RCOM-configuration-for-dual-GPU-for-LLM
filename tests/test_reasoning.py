@@ -93,6 +93,20 @@ def test_handle_resolves_capabilities_once_and_skips_reglob(monkeypatch):
     assert calls["reasoning"] == 1
 
 
+def test_qwen4_reports_native_high_default_and_off():
+    template = """
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+"""
+    capabilities = template_reasoning(template, "qwen4exp")
+    assert capabilities["efforts"] == ["default", "low", "high", "xhigh", "off"]
+    assert capabilities["default_effort"] == "high"
+    result, metadata = coding_request({"reasoning_effort": "off"}, capabilities=capabilities,
+                                      default_effort="default", server_budget=-1, server_mode="auto")
+    assert result["reasoning_effort"] == "off"
+    assert metadata["effective_effort"] == "none"
+
+
 def test_missing_reasoning_counts_are_unknown_not_visible_output():
     result = app.ChatService._normalize_usage({"reasoning_observed": True,
                                                "usage": {"completion_tokens": 50}})

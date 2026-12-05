@@ -119,6 +119,17 @@ def test_run_history_and_dashboard_filter_by_os(tmp_path):
     assert dest.dashboard()["summary"]["total_runs"] == 3
 
 
+def test_run_history_paginates_after_searching_all_saved_runs(tmp_path):
+    store = make_runs_db(tmp_path / "chatbot.sqlite3", "Windows", ["a-old", "b-old", "c-new"])
+
+    assert [run["id"] for run in store.recent(limit=1)] == ["c-new"]
+    filters = {"search": "OLD", "mode": "single_gpu", "status": "completed", "host_os": "Windows"}
+    assert store.count_runs(**filters) == 2
+    assert [run["id"] for run in store.recent(limit=1, **filters)] == ["b-old"]
+    assert [run["id"] for run in store.recent(limit=1, offset=1, **filters)] == ["a-old"]
+    assert store.count_runs(**{**filters, "status": "failed"}) == 0
+
+
 def test_training_runs_filter_by_os(tmp_path):
     store = TrainingStore(tmp_path / "t.sqlite3")
     store.create_run({"name": "win", "host_os": {"system": "Windows"}})
@@ -143,3 +154,97 @@ def test_usage_rows_are_added_and_existing_ones_kept(tmp_path):
     with sqlite3.connect(dest) as c:
         assert c.execute("SELECT requests FROM project_usage WHERE usage_date = '2026-11-01'").fetchone()[0] == 5   # kept
         assert c.execute("SELECT COUNT(*) FROM project_usage").fetchone()[0] == 2
+
+
+# ------------------------------------------------- guards added after a service started on the wrong data folder
+
+
+def test_parent_of_the_real_data_folder_is_recognised(tmp_path):
+    real = tmp_path / "dual-gpu-data" / "chat_runs"
+    TrainingStore(real / "training.sqlite3").close()
+    assert datasafe.misplaced_data_dir(tmp_path / "dual-gpu-data") == real
+    assert datasafe.misplaced_data_dir(real) is None                       # the right folder
+    assert datasafe.misplaced_data_dir(tmp_path / "fresh") is None         # a new install: nothing anywhere
+
+
+def test_a_smaller_database_does_not_overwrite_the_shared_snapshot(tmp_path):
+    from dual_gpu_setup.exchange import ExchangeSync
+
+    full = TrainingStore(tmp_path / "real" / "training.sqlite3")
+    full.create_run({"name": "stage1", "host_os": {"system": "Linux"}})
+    shared = tmp_path / "shared"
+    good = ExchangeSync(shared, "Linux", tmp_path / "real", tmp_path / "real" / "chatbot.sqlite3", full.path)
+    assert good.export_training_snapshot(force=True)["written"]
+    stray = TrainingStore(tmp_path / "stray" / "training.sqlite3")         # a service on the wrong folder
+    stray.create_run({"name": "stage3", "host_os": {"system": "Linux"}})
+    bad = ExchangeSync(shared, "Linux", tmp_path / "stray", tmp_path / "stray" / "chatbot.sqlite3", stray.path)
+    result = bad.export_training_snapshot(force=True)
+    assert result["written"] is False and "not overwritten" in result["reason"]
+    snapshot = shared / "linux" / "training-linux.sqlite3"
+    with sqlite3.connect(snapshot) as c:
+        assert [r[0] for r in c.execute("SELECT name FROM training_runs")] == ["stage1"]
+    full.create_run({"name": "stage2", "host_os": {"system": "Linux"}})     # the real database grew: a superset is fine
+    assert good.export_training_snapshot(force=True)["written"]
+
+
+def test_first_import_from_the_other_os_is_backed_up_and_counted(tmp_path):
+    from dual_gpu_setup.exchange import ExchangeSync
+
+    windows = TrainingStore(tmp_path / "w" / "training.sqlite3")
+    windows.create_run({"name": "smoke", "host_os": {"system": "Windows"}})
+    shared = tmp_path / "shared"
+    ExchangeSync(shared, "Windows", tmp_path / "w", tmp_path / "w" / "chatbot.sqlite3", windows.path).export_training_snapshot(force=True)
+    linux = TrainingStore(tmp_path / "l" / "training.sqlite3")
+    linux.create_run({"name": "stage1", "host_os": {"system": "Linux"}})
+    sync = ExchangeSync(shared, "Linux", tmp_path / "l", tmp_path / "l" / "chatbot.sqlite3", linux.path,
+                        merge_training=merge_training_db)
+    result = sync.import_all()
+    assert result["errors"] == [] and result["imported_rows"]["training_runs"] == 1
+    backup = tmp_path / "l" / "backups" / "training.sqlite3.pre-exchange-import-windows.bak"
+    with sqlite3.connect(backup) as c:                                       # the state before the import
+        assert [r[0] for r in c.execute("SELECT name FROM training_runs")] == ["stage1"]
+
+
+# ------------------------------------------------- one shared store, named in each OS's config file
+
+
+def test_data_folder_comes_from_the_config_and_a_missing_store_is_refused(tmp_path, monkeypatch, capsys):
+    import app
+
+    base = (Path(__file__).resolve().parent / "test_config.py").read_text(encoding="utf-8")
+    body = base.split('_MINIMAL_TOML = """', 1)[1].split('"""', 1)[0].format(lmstudio_home=tmp_path.as_posix(),
+                                                                             models_dir=tmp_path.as_posix())
+    store = tmp_path / "shared" / "chat_runs"
+    config = tmp_path / "dual_gpu.toml"
+    config.write_text(f'[project]\ndata_dir = "{store.as_posix()}"\n' + body, encoding="utf-8")
+    assert datasafe.configured_data_dir(config) == store.as_posix()
+    monkeypatch.setattr(sys, "argv", ["app.py", "--config", str(config), "--check", "--skip-backup"])
+    assert app.main() == 2 and "does not exist" in capsys.readouterr().out      # disk not mounted: no new empty store
+    assert not store.exists()
+    store.mkdir(parents=True)
+    assert app.main() == 0
+    assert str(store) in capsys.readouterr().out
+
+
+def test_launcher_forwards_the_configured_data_folder(monkeypatch, capsys, tmp_path):
+    import launch_service
+
+    probes = iter([None, {"state": "idle"}])
+    monkeypatch.setattr(launch_service, "_probe", lambda base_url, timeout=2.0: next(probes))
+    monkeypatch.setattr(launch_service, "interactive", lambda: False)
+    monkeypatch.setattr(launch_service, "detached_process_kwargs", lambda: {})
+    monkeypatch.setattr(launch_service, "configured_data_dir", lambda path: str(tmp_path / "shared-store"))
+    spawned = []
+
+    class Process:
+        pid = 4242
+
+        @staticmethod
+        def poll():
+            return None
+
+    monkeypatch.setattr(launch_service.subprocess, "Popen", lambda command, **kwargs: spawned.append(command) or Process())
+    monkeypatch.setattr(sys, "argv", ["launch_service.py", "--start", "--config", str(tmp_path / "c.toml"), "--no-browser"])
+    assert launch_service.main() == 0
+    command = spawned[0]
+    assert command[command.index("--data-dir") + 1] == str(tmp_path / "shared-store")

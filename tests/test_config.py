@@ -188,3 +188,12 @@ pin_lane = "nonexistent"
     )
     with pytest.raises(SystemExit):
         load_config(config_path)
+
+
+def test_exchange_dir_is_off_by_default_and_read_from_the_project_section(tmp_path: Path):
+    body = _MINIMAL_TOML.format(lmstudio_home=tmp_path.as_posix(), models_dir=tmp_path.as_posix())
+    config_path = tmp_path / "minimal.toml"
+    config_path.write_text(body, encoding="utf-8")
+    assert load_config(config_path).project.exchange_dir == ""
+    config_path.write_text('[project]\nexchange_dir = "../../dual-gpu-exchange"\n' + body, encoding="utf-8")
+    assert load_config(config_path).project.exchange_dir == "../../dual-gpu-exchange"   # resolved by app.py against the file

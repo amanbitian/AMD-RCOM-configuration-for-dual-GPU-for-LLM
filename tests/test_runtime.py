@@ -11,7 +11,7 @@ import pytest
 from dual_gpu_setup import lmstudio
 from dual_gpu_setup.config import ModelConfig, load_config
 from dual_gpu_setup.lmstudio import RuntimeInfo, parse_runtime, runtime_info, vendor_bin
-from dual_gpu_setup.server import LlamaServerProcess, compat_args
+from dual_gpu_setup.server import LlamaServerProcess, compat_args, validate_model_files
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "example.dual_gpu.toml"
 VERSION_TEXT = "version: 0.7.0-dev (build 11699, commit 7182ef71e)\nbuilt with Clang 20.1.8 for Windows x86_64\n"
@@ -249,3 +249,50 @@ def test_start_error_quotes_the_servers_own_message(tmp_path):
         encoding="utf-8",
     )
     assert process._log_tail() == "error: invalid argument: --no-mmap"
+
+
+def test_qwen4_selects_new_runtime_without_moving_other_models(gguf_writer, monkeypatch):
+    config = load_config(EXAMPLE)
+    flags = frozenset({"--load-mode", "--lazy-mode"})
+    bundled = RuntimeInfo("bundled.exe", "lmstudio", build=1, commit="59b7165", flags=flags)
+    native = replace(NEW_BUILD, flags=flags)
+
+    def runtime(candidate, _backend):
+        return native if candidate.discovery.backend_server_binaries else bundled
+
+    monkeypatch.setattr(lmstudio, "runtime_info", runtime)
+    qwen4 = gguf_writer("model.gguf", {"tokenizer.ggml.pre": "qwen4", "general.architecture": "qwen4exp"})
+    flash_next = gguf_writer("flash.gguf", {"tokenizer.ggml.pre": "qwen35", "general.architecture": "qwen4exp"})
+    assert not lmstudio.model_runtime_config(config, "rocm", qwen4).discovery.backend_server_binaries
+    assert lmstudio.model_runtime_config(config, "rocm", flash_next) is config
+    native = replace(native, build=12973)
+    assert lmstudio.model_runtime_config(config, "rocm", qwen4) is config
+
+
+def test_qwen4_launch_defaults_and_mtp_sidecar(tmp_path, gguf_writer):
+    runtime = replace(MEMORY_BUILD, flags=MEMORY_BUILD.flags | {
+        "--lazy-mode", "--spec-type", "--spec-draft-model", "--spec-draft-n-max",
+    })
+    process = _process(tmp_path, runtime)
+    base = gguf_writer("model.gguf", {"tokenizer.ggml.pre": "qwen4"}, ["per_layer_token_embd.weight"])
+    header_bytes = (base.stat().st_size + 31) // 32 * 32
+    with base.open("r+b") as handle:
+        handle.truncate(header_bytes + 512)
+    sidecar = gguf_writer("mtp-qwen4.gguf", {}, ["blk.40.nextn.eh_proj.weight"])
+    process.device = "ROCm0,ROCm1"
+    process.model = replace(process.model, spec_type="draft-mtp", draft_model=str(sidecar), draft_max=3)
+    validate_model_files(process.config, process.model, base)
+    command = process.build_command()
+    assert _value(command, "--load-mode") == "mmap"
+    assert _value(command, "--lazy-mode") == "on"
+    assert _value(command, "--split-mode") == "layer"
+    assert _value(command, "--spec-type") == "draft-mtp"
+    assert _value(command, "--spec-draft-model") == str(sidecar)
+    assert _value(command, "--spec-draft-n-max") == "3"
+    assert not lmstudio.is_primary_gguf(sidecar)
+
+    process.model = replace(process.model, extra_args=["-lm", "none", "-lzm", "off", "-sm", "tensor"])
+    command = process.build_command()
+    assert not {"--load-mode", "--lazy-mode", "--split-mode"} & set(command)
+    with pytest.raises(RuntimeError, match="contains no nextn"):
+        validate_model_files(process.config, replace(process.model, draft_model=str(base)), base)
