@@ -21,6 +21,9 @@ include-package-data = true
 [tool.setuptools.packages.find]
 include = ["dual_gpu_setup*"]
 
+[tool.setuptools.package-data]
+dual_gpu_setup = ["skills/*/SKILL.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # pytest's default basetemp (a shared dir under the system temp root) can hit permission

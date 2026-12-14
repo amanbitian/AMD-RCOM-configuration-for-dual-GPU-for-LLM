@@ -1,0 +1,52 @@
+{
+  "id": "dual-gpu-harness-eval-v1",
+  "version": 1,
+  "cases_per_category": 6,
+  "categories": [
+    "coding",
+    "threejs",
+    "relevancy",
+    "agentic",
+    "repo"
+  ],
+  "lanes": [
+    {
+      "id": "r9700",
+      "device": "AMD Radeon AI PRO R9700",
+      "model": "Qwen3.8-27B",
+      "quantization": "Q4_K_M",
+      "windows_gguf": "G:/LLM models/lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf"
+    },
+    {
+      "id": "9070xt",
+      "device": "AMD Radeon RX 9070 XT",
+      "model": "Qwen4-35B-A3B",
+      "quantization": "UD-Q3_K_XL",
+      "windows_gguf": "G:/LLM models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
+    }
+  ],
+  "initial_profile": {
+    "context_window": 32768,
+    "context_note": "OpenCode 1.18.35 sends ~22K characters of system prompt plus 11-15K characters of tool schemas before the task (measured against a mock gateway), roughly 9-10K tokens. 8192 cannot hold that, so 8K would measure prompt size, not harness ability.",
+    "attempts_per_case": 3,
+    "workspace_location": "outside the repository",
+    "cloud_fallback": false
+  },
+  "comparators": [
+    "studio",
+    "cline",
+    "opencode",
+    "direct-api-baseline"
+  ],
+  "scoring": {
+    "case_pass": "all assertions pass",
+    "category_weight": 0.2,
+    "pilot_case_ids": [
+      "code-04",
+      "three-04",
+      "rel-01",
+      "agent-01",
+      "repo-01"
+    ]
+  }
+}

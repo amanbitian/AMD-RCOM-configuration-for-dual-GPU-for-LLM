@@ -11,6 +11,7 @@ GGUF format reference: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md
 
 from __future__ import annotations
 
+import os
 import re
 import struct
 from functools import lru_cache
@@ -106,7 +107,24 @@ def read_metadata(path: Path, wanted_keys: set[str] | None = None, *, skip_token
     stays fast even on models with huge tokenizer vocabularies. `skip_tokenizer`
     excludes the tokenizer section when only architecture fields are needed.
     Stops right after the metadata section, before tensor info and data.
+
+    Partial reads are remembered until the file changes: stepping over a tokenizer takes a noticeable fraction of a
+    second, and one load decision asks for the same few fields many times.
     """
+    if wanted_keys is None and not skip_tokenizer:
+        return _read_metadata(path, None, False)
+    stat = os.stat(path)
+    return dict(_remembered_metadata(str(path), stat.st_size, stat.st_mtime_ns,
+                                     None if wanted_keys is None else frozenset(wanted_keys), skip_tokenizer))
+
+
+@lru_cache(maxsize=512)
+def _remembered_metadata(path: str, size: int, mtime_ns: int, wanted_keys: frozenset[str] | None,
+                         skip_tokenizer: bool) -> dict[str, Any]:
+    return _read_metadata(path, wanted_keys, skip_tokenizer)
+
+
+def _read_metadata(path: str | Path, wanted_keys: frozenset[str] | None, skip_tokenizer: bool) -> dict[str, Any]:
     with open(path, "rb") as f:
         magic = f.read(4)
         if magic != _MAGIC:

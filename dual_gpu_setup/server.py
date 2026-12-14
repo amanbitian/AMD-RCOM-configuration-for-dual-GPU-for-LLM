@@ -497,6 +497,7 @@ class LlamaServerProcess:
         expected_bytes = self.model_path.stat().st_size
         if is_qwen4(self.model_path):
             expected_bytes = model_bytes(self.config, self.model) - qwen4_ple_bytes(self.model_path)
+        expected_bytes = max(0, expected_bytes - int(self.model.offload_gb * 1024**3))  # in system RAM on purpose
         error = placement_error(float(metrics.get("dedicated_gb", 0.0)), expected_bytes, self.device)
         if error:
             self.stop()

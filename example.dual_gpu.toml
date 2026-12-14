@@ -33,6 +33,7 @@ vram_safety_fraction = 0.90
 ctx_min = 16384
 ctx_mid = 32768
 ctx_max = 49152
+coding_context = 65536  # what the coding agent asks for when it loads a model; 0 = the usual size
 ctx_mid_headroom_gb = 5
 ctx_max_headroom_gb = 10
 safety_tokens = 256

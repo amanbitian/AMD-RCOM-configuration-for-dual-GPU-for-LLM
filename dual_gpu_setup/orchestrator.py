@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -165,6 +166,42 @@ def offloaded_weights_gb(model_path: Path, size_gb: float, *arg_lists: list[str]
     if ngl is not None and 0 <= ngl < layers:
         offloaded += (size_gb - offloaded) * (1 - ngl / layers)
     return max(0.0, min(size_gb, offloaded))
+
+
+PLACEMENT_FLAGS = {"--cpu-moe", "--n-cpu-moe", "-ngl", "--n-gpu-layers", "--gpu-layers", "--override-tensor", "-ot",
+                   "--shard", "--ple"}
+
+
+def offload_to_ram(model: ModelConfig, path: Path, size_gb: float, excess_gb: float, *arg_lists: list[str] | None) -> ModelConfig | None:
+    """`model`, set to keep at least `excess_gb` of its weights in system RAM; None when that cannot be done. A model
+    made of experts keeps those in RAM, which costs the least speed; any other keeps whole layers there."""
+    if PLACEMENT_FLAGS & {str(a) for lst in (*arg_lists, model.extra_args) for a in (lst or [])} or model.gpu_layers is not None:
+        return None  # placed by hand
+    try:
+        meta = gguf.read_metadata(path, skip_tokenizer=True)
+    except (OSError, gguf.GGUFParseError, ValueError):
+        return None
+    arch = meta.get("general.architecture")
+    layers = meta.get(f"{arch}.block_count")
+    if not isinstance(layers, int) or layers < 1:
+        return None
+    experts = bool(meta.get(f"{arch}.expert_count"))
+
+    def placed(count: int) -> ModelConfig:
+        return (replace(model, extra_args=[*model.extra_args, "--n-cpu-moe", str(count)]) if experts
+                else replace(model, gpu_layers=layers - count))
+
+    already = offloaded_weights_gb(path, size_gb, *arg_lists, model.extra_args)
+
+    def moved(count: int) -> float:
+        option = placed(count)
+        return offloaded_weights_gb(path, size_gb, *arg_lists, option.extra_args, gpu_layers=option.gpu_layers) - already
+
+    most = moved(layers)
+    if most <= 0 or excess_gb > most:
+        return None
+    count = min(layers, math.ceil(excess_gb / most * layers))
+    return replace(placed(count), offload_gb=round(moved(count), 2))
 
 
 def estimate_kv_cache_gb(model_path: Path, context_size: int, cache_type_k: str = "f16",

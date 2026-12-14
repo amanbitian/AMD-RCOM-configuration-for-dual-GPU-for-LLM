@@ -233,7 +233,8 @@ when supplied by the backend; chunk counts are not token counts.
 Aggregated analytics across the complete stored history. Optional query parameters:
 `project_id=<uuid>`, `workload_kind=evaluation|coding_agent`, and a date range
 `start_date=YYYY-MM-DD` / `end_date=YYYY-MM-DD` (both inclusive; either may be given alone;
-a malformed date returns 400). When a date range is set, every summary, per-model, per-level,
+a malformed date returns 400). `tz_offset` (whole minutes east of UTC, -840 to 840, default 0) makes the range and
+the `daily` buckets follow local days. When a date range is set, every summary, per-model, per-level,
 per-project, tool-event, and `daily` aggregate is restricted to it, and `daily` returns every
 day in range rather than the default last 14. The applied range echoes back as `filters`.
 
@@ -308,8 +309,9 @@ day in range rather than the default last 14. The applied range echoes back as `
 
 ## GET `/api/runs`
 
-**Needs:** optional query parameters `limit` (1-500), `offset`, `project_id`, and
-`workload_kind`. Defaults to the 100 most recent runs.
+**Needs:** optional query parameters `limit` (1-500), `offset`, `project_id`,
+`workload_kind`, and `source` (`coding_agent` for the built-in coding agent's model calls).
+Defaults to the 100 most recent runs.
 
 **Shares:** `{"runs": [<run row>, ...], "total": int, "limit": int, "offset": int}` — each run row:
 ```jsonc
@@ -335,6 +337,7 @@ day in range rather than the default last 14. The applied range echoes back as `
   "project_id": "uuid | null", "agent_session_id": "uuid | null",
   "coding_task_id": "uuid | null", "agent_role": "string | null",
   "workload_kind": "evaluation | coding_agent",
+  "source": "coding_agent | null (set by the built-in coding agent; external agents using the gateway leave it null)",
   "backend": "llama.cpp | LM Studio (derived at read time from configuration.runtime.source; older runs without it fall back by created_at)",
   "os": "Windows | Linux (derived at read time from host_os.system; runs without host_os report Windows)",
   "host_os": {
@@ -1094,7 +1097,10 @@ without waiting for or interrupting the other GPU.
 
 **Needs:** `model` (catalog name/id), `lane` (lane key), and optional `context_window`,
 `input_tokens`, and `max_output_tokens` with the same validation rules as
-`/api/clients/deploy`. The caller must have no outstanding chat request on the lane being
+`/api/clients/deploy`. Optional `reasoning_mode` (`on`, `off` or `auto`) and `reasoning_budget`
+(-1 for unlimited, or a token count) load the model with those thinking settings; send the values
+`/api/status` reported for the lane to load it again as it was, for example in Coding agent mode
+(`auto`, -1). The caller must have no outstanding chat request on the lane being
 replaced. Simultaneous lane replacements are serialized server-side rather than returning 409.
 
 **Works from an idle service — you do not need `/api/clients/deploy_parallel` first.** With
@@ -1113,6 +1119,27 @@ path that recorded no request string (a direct `/api/deploy` that omitted `lane`
 falls back to the resolved short display name for that one entry — the same value `servers[]`
 reports. `servers[].model` remains the resolved short name for every lane and is still not
 comparable against a catalog id you requested with.
+
+## GET `/api/load-plan`
+
+What loading a model with a given context window would take on each GPU. Loads nothing. The dashboard's context window
+list uses it.
+
+| query | notes |
+|---|---|
+| `model` | required; name or catalog id |
+| `context` | tokens; 0 or omitted: the size the service would choose, on `lane` when given |
+| `lane` | optional lane key |
+| `multi` | `1` to split the model over both GPUs, with an optional `tensor_split` |
+| `coding` | `1` to choose the automatic size the way the coding agent does |
+
+**Shares:** `context_window`, `trained_context` (the model's own limit), `context_known` (false when the file does not
+say what its context costs), `host_gb` (part of the model that always stays in system RAM), `ram_free_gb`, and
+`targets`, one per GPU: `lane`, `display`, `total_gb`, `other_gb` (held by programs other than this service's model
+servers), `model_gb`, `context_gb`, `working_gb`, `need_gb`, `free_gb`, `over_gb` (does not fit, and goes to system
+RAM), `blocked` (why the service would refuse the load, or null), `largest` (the largest size that leaves 1 GB spare,
+or null) and `steps` (`tokens`, `over_gb`, `blocked` for each size offered). Figures are estimates in GiB. Unknown
+model or lane, or a bad number: `400`.
 
 ## POST `/api/clients/check_fit`
 
@@ -1177,3 +1204,138 @@ once per candidate model, without affecting whatever is currently loaded.
 "resources": {...}}` with one description string per field — this is the machine-readable
 version of the tables in this document, kept in sync in [app.py](app.py)
 (`CLIENT_METRICS_SCHEMA`).
+
+## Managed agent jobs
+
+The Studio harness is an opt-in pilot. Set `agent_jobs_enabled = true` within the
+existing `[project]` section and restart the service. These endpoints require a
+loopback connection and loopback `Host`. Requests and validated assets live in
+`agent_jobs.sqlite3` beside the existing databases.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /api/harnesses` | Studio managed execution status and external connection options |
+| `GET /api/harnesses/{id}` | Capability record for `studio`, `cline`, or `opencode` |
+| `GET /api/skills` | Bundled skill IDs, versions, and artifact types |
+| `GET /api/model-harness-compatibility` | Loaded single-GPU model names, lane IDs, contexts, and busy state |
+| `POST /api/agent-jobs` | `202` and the job record |
+| `GET /api/agent-jobs` | Recent jobs for the Three.js Creator panel |
+| `GET /api/agent-jobs/{id}` | Job status, stage metrics, and any validated result |
+| `POST /api/agent-jobs/{id}/cancel` | Request cancellation using `{}` as the JSON body |
+| `GET /api/agent-jobs/{id}/artifact` | Download the validated scene as `asset.mjs` |
+
+For `POST /api/agent-jobs`, send `Content-Type: application/json`. Use model names
+from `loaded_models`, which reflect the quantizations of the models you loaded.
+
+```json
+{
+  "harness": "studio",
+  "skill": "threejs-asset",
+  "task": "Build a low-poly stone pavilion with four columns and a stepped roof",
+  "model": "builder-model-as-listed",
+  "lane": "r9700",
+  "reviewer": {"model": "review-model-as-listed", "lane": "9070xt"},
+  "max_dimensions": [12, 8, 12],
+  "local_only": true
+}
+```
+
+`skill`, `task`, `model`, and `lane` are required. `harness` defaults to `studio`.
+Omit `reviewer` for a single-GPU baseline. With `reviewer`, Studio runs the builder
+first and then sends the validated scene and bounds to the reviewer on its own lane.
+`max_dimensions` is an optional X/Y/Z limit in scene units. `project_id` optionally
+links the job to an existing project. `context_window`, if supplied, must match the
+loaded model context. `reasoning_effort` defaults to the loaded model's behavior.
+Explicit effort values require a model deployed in Coding agent mode and support
+from its template. Both context and effort can also be set in `reviewer`.
+`max_runtime_minutes` defaults to 5 and accepts whole minutes from 1 to 15.
+Supply an `idempotency_key` to safely retry a submission. Reusing a key with
+different input returns `409`.
+
+Studio uses the named single-GPU deployments with the existing busy and lease checks.
+It sends requests to the local model endpoint. The pilot accepts declarative primitive
+geometry and generates a module from a fixed template. Import its `createAsset` export
+and call `createAsset(THREE)` using your application's Three.js instance.
+
+Poll while the job reports `running` or `cancel_requested`. Terminal statuses are
+`completed`, `failed`, `cancelled`, and `interrupted`. Cancellation takes effect
+after the current model call returns or times out. The job keeps a validated asset
+when the optional review fails or is cancelled. If present, `result.artifact_url`
+downloads that module. `result.geometry` has part count and bounding dimensions.
+`result.builder` and `result.reviewer` report model, lane, timing, and token usage.
+`result.review.verdict` is an advisory `pass` or `revise` based on the scene JSON.
+
+### Harness benchmarks
+
+These loopback routes use the same `project.agent_jobs_enabled` switch and the bundled evaluation dataset.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /api/harness-benchmarks` | Case catalog, harness and grading readiness, and recent benchmark runs |
+| `POST /api/harness-benchmarks` | Start a benchmark for one case on a loaded model |
+| `GET /api/harness-benchmarks/{id}` | Status, elapsed time, and per-assertion score |
+| `POST /api/harness-benchmarks/{id}/cancel` | Request cancellation using a JSON object |
+
+Submit `case`, `harness`, `model`, and `lane`. An optional `context_window` must match
+the loaded deployment. `max_runtime_minutes` limits the model stage and defaults to five.
+Studio supports Three.js cases. OpenCode runs with local file tools when its executable is
+available. The Direct API baseline accepts coding, Three.js, relevancy, and agentic cases.
+Python grading uses a local Docker `python:3.12-slim` image in an isolated container.
+Scores are saved in `harness_benchmarks.sqlite3`.
+
+## Built-in coding agent
+
+On by default (`project.coding_agent_enabled`). These routes require a loopback connection, a loopback `Host` and, when
+a browser sends `Origin`, this server's own origin. `POST` requires `Content-Type: application/json`.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /api/coding-agent` | Models with their thinking levels and preferred `harness`, GPUs, `command_modes`, `harnesses` (`id`, `name`, `installed`, `install`), and recent sessions |
+| `POST /api/coding-agent/sessions` | `202` and the new session |
+| `GET /api/coding-agent/sessions/{id}?after=N` | Status, live output, pending approval, `plan`, `context`, `warning` (memory trouble, or empty), and events after id `N` |
+| `GET /api/coding-agent/sessions/{id}/tree` | Files in the project folder |
+| `GET /api/coding-agent/sessions/{id}/file?path=` | One file's text |
+| `POST /api/coding-agent/sessions/{id}/messages` | Follow-up: `message`, plus any option to change |
+| `POST /api/coding-agent/sessions/{id}/commands` | Change how commands are handled: `{"command_mode": "ask" \| "auto" \| "off"}` |
+| `POST /api/coding-agent/sessions/{id}/approve` | `{"approval_id": "...", "approve": true or false}` |
+| `POST /api/coding-agent/sessions/{id}/cancel` | Stop the session |
+| `POST /api/coding-agent/sessions/{id}/undo` | Revert the session's file changes |
+| `GET /api/internet-traffic?since=&q=&source=&before=` | Internet connections, newest first: `connections` (200 at a time; `before` an id for older ones), and `hosts` and `totals` for the whole period. `sent` and `received` are bytes, or `null` when unknown |
+
+```json
+{
+  "workspace": "F:/Projects/todo-app",
+  "create_folder": true,
+  "task": "Build a command line todo app with tests",
+  "model": "model-id-from-the-overview",
+  "lane": "9070xt",
+  "reasoning_effort": "default",
+  "context_window": 0,
+  "harness": "qwen",
+  "command_mode": "ask",
+  "verify": true,
+  "review_rounds": 3,
+  "max_steps": 150
+}
+```
+
+`workspace`, `task` and `model` are required. `harness` is `studio`, `qwen`, `opencode` or `claude`; when left out
+it is `qwen` for Qwen 4 models if Qwen Code is installed, otherwise `studio`. One that is not installed is refused.
+`context_window` 0 (the default) uses the model as it is loaded, or lets
+the service choose; a number of tokens loads it again at that size if needed. `command_mode` can be `ask` (default, approve each command), `auto` (run
+commands without prompts), or `off` (disable shell commands). It also applies to reviews. Follow-ups
+inherit the previous mode unless they send a new one. `run_command` tool events include the mode used. `max_steps` is
+1-400 (default 150). With `verify`, a session is `completed` only if a reviewer passes it within `review_rounds` (1-6)
+reviews; otherwise it is `incomplete`. `reviewer` (`model`, `lane`, `reasoning_effort`) picks a different model to
+review. A developer or reviewer model that cannot fit its GPU is refused when the session starts.
+
+`plan` is a list of `{step, status}`, with status `pending`, `in_progress` or `done`. `context` is `null` or
+`{used, window, role, compacts_at, parts}`, in tokens. `parts` splits `used` into `messages`, `results` (files and
+command output), `tools` and `system`; it is an estimate, and missing in older sessions. Event kinds are `user`, `assistant`, `tool`, `note`, `review`
+(`verdict` is `pass`, `fail`, `unclear` or `error`, with `summary`, `requirements`, `issues`, `round`, `rounds`, `model`)
+and `compaction` (`role`, `before`, `after`, `window`, `notes`). `assistant` and `tool` events carry the `role`,
+`developer` or `reviewer`. An `assistant` event
+from another harness has its name in `harness`. One with `finish_reason` `repetition` was stopped for repeating itself.
+
+`project_id` links the session to an existing project. At most two sessions run at once, never in overlapping folders. Statuses are
+`running`, `waiting_approval`, `cancel_requested`, `completed`, `incomplete`, `failed`, `cancelled` and `interrupted`.

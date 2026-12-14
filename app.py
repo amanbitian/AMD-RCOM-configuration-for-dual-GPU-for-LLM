@@ -18,7 +18,8 @@ import time
 import uuid
 import webbrowser
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -35,16 +36,25 @@ from dual_gpu_setup import settings as service_settings
 from dual_gpu_setup.lmstudio import is_primary_gguf, lane_free_vram_gb, model_runtime_config, model_size_gb, resolve_model_path
 from dual_gpu_setup.lmstudio_gpus import GpuSelectionError, get_selection, release, set_selection
 from dual_gpu_setup.orchestrator import (
-    cache_types_from_args, ctx_for, estimate_kv_cache_gb, lane_capacity_gb, offloaded_weights_gb, resolve_context_window,
+    cache_types_from_args, ctx_for, estimate_kv_cache_gb, lane_capacity_gb, offload_to_ram, offloaded_weights_gb, resolve_context_window,
 )
 from dual_gpu_setup.hostos import get_host
 from dual_gpu_setup.host_info import default_config_name, detached_process_kwargs, os_info, os_log_line
 from dual_gpu_setup.scheduling.leases import LeaseError, LeaseStore
 from dual_gpu_setup.server import PLACEMENT_MIN_VRAM_FRACTION, LlamaServerProcess, validate_model_files
-from dual_gpu_setup.gguf import fingerprint as gguf_fingerprint, is_qwen4, model_file_error, qwen4_ple_bytes
+from dual_gpu_setup.gguf import (
+    fingerprint as gguf_fingerprint, is_qwen4, model_file_error, qwen4_ple_bytes,
+    read_metadata as gguf_metadata,
+)
 from dual_gpu_setup.osfilter import normalize_os
-from dual_gpu_setup.reasoning import coding_request, model_reasoning
-from dual_gpu_setup import datasafe
+from dual_gpu_setup.reasoning import coding_request, model_reasoning, thinking_choices
+from dual_gpu_setup import coding_compare, coding_harness, datasafe, load_plan
+from dual_gpu_setup.agent_jobs import AgentJobs, JobError, harnesses, skills
+from dual_gpu_setup.internet_traffic import Traffic
+from dual_gpu_setup.coding_agent import (
+    COMMAND_MODES, SOURCE as CODING_SOURCE, AgentError, Cancelled, CodingAgent, stream_chat,
+)
+from dual_gpu_setup.harness_benchmark import EVAL_DIR, HarnessBenchmarks
 from dual_gpu_setup.canary import run_split_canary
 from dual_gpu_setup.supervisor import CrashTracker
 from dual_gpu_setup.logs import LOGGER_NAME, is_routine_poll, setup_service_logging
@@ -67,6 +77,9 @@ from dual_gpu_setup.training.store import TrainingError, TrainingStore
 APP_VERSION = "0.1.0"
 RUN_SCHEMA_VERSION = 2  # 1 = original; 2 adds origin_os / origin_os_inferred / model_fingerprint (add-only)
 API_VERSION = "1"
+UNKNOWN_KV_GB = 4.0  # room left for a larger context when a model's memory use for it cannot be computed (hybrid models)
+OFFLOAD_SPARE_GB = 0.5  # a little more than needed moves to system RAM, as the sizes are estimates
+RAM_SPARE_GB = 2.0  # system RAM left free when a model is put there
 DEFAULT_REASONING_PRESETS = {"off": 0, "low": 1024, "medium": 4096, "high": 8192}
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -135,6 +148,11 @@ CLIENT_METRICS_SCHEMA = {
 # Endpoints that load, stop or reconfigure GPU work. They must carry a JSON content type, which makes a browser send a
 # CORS preflight first, so another web page cannot trigger them with a hidden form POST.
 JSON_ONLY_CONTROL_POSTS = frozenset({"/api/deploy", "/api/unload", "/api/models/refresh", "/api/lanes/auto-use"})
+AGENT_DISCOVERY_PATHS = frozenset({"/api/harnesses", "/api/skills", "/api/model-harness-compatibility"})
+HARNESS_BENCHMARKS_PATH = "/api/harness-benchmarks"
+CODING_AGENT_PATH = "/api/coding-agent"
+TRAFFIC_PATH = "/api/internet-traffic"
+THREE_STATIC = frozenset({"three.module.min.js", "three.core.min.js"})
 
 
 def kv_estimate(path: Path, context: int, *arg_lists: list[str] | None) -> tuple[float | None, str]:
@@ -527,6 +545,8 @@ class RunStore:
                 "origin_os_inferred": "INTEGER NOT NULL DEFAULT 0",
                 # file identity independent of path, so models match across Windows and Linux
                 "model_fingerprint": "TEXT",
+                # which Studio feature made the request ("coding_agent"); NULL for chat and gateway traffic
+                "source": "TEXT",
             }
             for name, data_type in migrations.items():
                 if name not in columns:
@@ -539,6 +559,7 @@ class RunStore:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_runs_project_id ON runs(project_id, created_at DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_runs_origin_os ON runs(origin_os, created_at DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(agent_session_id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_runs_source ON runs(source, created_at DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_runs_coding_task_id ON runs(coding_task_id)")
             client_columns = {row[1] for row in connection.execute("PRAGMA table_info(clients)")}
             if "project_id" not in client_columns:
@@ -616,8 +637,8 @@ class RunStore:
                     model_name, model_path, lane_keys_json, device_json, context_window,
                     reasoning_budget, request_json, configuration_json, client_id, task_label,
                     project_id, agent_session_id, coding_task_id, agent_role, workload_kind,
-                    host_os_json, origin_os, model_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    host_os_json, origin_os, model_fingerprint, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -645,6 +666,7 @@ class RunStore:
                     json.dumps(record.get("host_os") or os_info(), ensure_ascii=False),
                     (record.get("host_os") or os_info()).get("system"),
                     gguf_fingerprint(record.get("model_path")),
+                    record.get("source"),
                 ),
             )
 
@@ -895,11 +917,12 @@ class RunStore:
         status: str | None,
         mode: str | None,
         search: str | None,
+        source: str | None = None,
     ) -> tuple[str, list[str]]:
         conditions: list[str] = []
         params: list[str] = []
         for column, value in (("project_id", project_id), ("workload_kind", workload_kind),
-                              ("origin_os", host_os), ("status", status), ("mode", mode)):
+                              ("origin_os", host_os), ("status", status), ("mode", mode), ("source", source)):
             if value:
                 conditions.append(f"{column} = ?")
                 params.append(value)
@@ -924,10 +947,11 @@ class RunStore:
         status: str | None = None,
         mode: str | None = None,
         search: str | None = None,
+        source: str | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 500))
         offset = max(0, offset)
-        where, params = self._history_filter(project_id, workload_kind, host_os, status, mode, search)
+        where, params = self._history_filter(project_id, workload_kind, host_os, status, mode, search, source)
         with self.lock, self.connect() as connection:
             rows = connection.execute(
                 f"SELECT * FROM runs{where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
@@ -937,8 +961,8 @@ class RunStore:
 
     def count_runs(self, project_id: str | None = None, workload_kind: str | None = None,
                    host_os: str | None = None, *, status: str | None = None, mode: str | None = None,
-                   search: str | None = None) -> int:
-        where, params = self._history_filter(project_id, workload_kind, host_os, status, mode, search)
+                   search: str | None = None, source: str | None = None) -> int:
+        where, params = self._history_filter(project_id, workload_kind, host_os, status, mode, search, source)
         with self.lock, self.connect() as connection:
             return int(connection.execute(f"SELECT COUNT(*) FROM runs{where}", params).fetchone()[0])
 
@@ -948,12 +972,30 @@ class RunStore:
         # also validates the YYYY-MM-DD format (ValueError on anything else).
         return (datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
 
+    @classmethod
+    def _date_bounds(cls, start_date: str | None, end_date: str | None, tz_offset: int) -> tuple[str | None, str | None]:
+        """UTC text bounds [start, end) for whole days in a zone `tz_offset` minutes east of UTC."""
+        end = cls._day_after(end_date) if end_date else None
+        if not tz_offset:
+            return start_date, end
+
+        def shift(day: str | None) -> str | None:
+            if not day:
+                return None
+            return (datetime.strptime(day, "%Y-%m-%d") - timedelta(minutes=tz_offset)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        return shift(start_date), shift(end)
+
     def _dashboard_runs(
         self, project_id: str | None = None, workload_kind: str | None = None,
         start_date: str | None = None, end_date: str | None = None, host_os: str | None = None,
+        tz_offset: int = 0, source: str | None = None,
     ) -> list[dict[str, Any]]:
         conditions: list[str] = []
         params: list[Any] = []
+        if source:
+            conditions.append("source = ?")
+            params.append(source)
         if project_id:
             conditions.append("project_id = ?")
             params.append(project_id)
@@ -965,12 +1007,13 @@ class RunStore:
             params.append(host_os)
         # created_at is ISO text, so lexicographic bounds match chronological ones and use
         # the created_at index. start is inclusive; end covers its whole day.
-        if start_date:
+        start, end = self._date_bounds(start_date, end_date, tz_offset)
+        if start:
             conditions.append("created_at >= ?")
-            params.append(start_date)
-        if end_date:
+            params.append(start)
+        if end:
             conditions.append("created_at < ?")
-            params.append(self._day_after(end_date))
+            params.append(end)
         where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
         # WAL readers need not hold the writer lock. Do not copy/parse large prompt,
         # completion, or backend-response bodies for performance aggregates.
@@ -978,9 +1021,11 @@ class RunStore:
             rows = connection.execute(f"""
                 SELECT id, created_at, status, mode, target, model_name, lane_keys_json,
                     context_window, reasoning_budget, project_id, agent_role, task_label,
-                    workload_kind, usage_json, timing_json, resources_json, host_os_json, finished_at,
+                    workload_kind, source, usage_json, timing_json, resources_json, host_os_json, finished_at,
                     json_object(
                         'reasoning', json_extract(configuration_json, '$.reasoning'),
+                        'coding_session_id', json_extract(configuration_json, '$.coding_session_id'),
+                        'harness', json_extract(configuration_json, '$.harness'),
                         'runtime', json_object(
                             'source', json_extract(configuration_json, '$.runtime.source'),
                             'build', json_extract(configuration_json, '$.runtime.build')
@@ -1013,11 +1058,12 @@ class RunStore:
     def dashboard(
         self, project_id: str | None = None, workload_kind: str | None = None,
         start_date: str | None = None, end_date: str | None = None, host_os: str | None = None,
+        tz_offset: int = 0,
     ) -> dict[str, Any]:
         # Dashboard aggregates intentionally use the complete matching history (optionally
         # narrowed to a date range). The prior implementation called recent(1000), which
         # was silently capped to 500 records.
-        runs = self._dashboard_runs(project_id, workload_kind, start_date, end_date, host_os)
+        runs = self._dashboard_runs(project_id, workload_kind, start_date, end_date, host_os, tz_offset)
 
         def nums(path: tuple[str, str], selected: list[dict[str, Any]] = runs) -> list[float]:
             parent, child = path
@@ -1161,12 +1207,13 @@ class RunStore:
         if project_id:
             tool_conditions.append("project_id = ?")
             tool_params.append(project_id)
-        if start_date:
+        tool_start, tool_end = self._date_bounds(start_date, end_date, tz_offset)
+        if tool_start:
             tool_conditions.append("occurred_at >= ?")
-            tool_params.append(start_date)
-        if end_date:
+            tool_params.append(tool_start)
+        if tool_end:
             tool_conditions.append("occurred_at < ?")
-            tool_params.append(self._day_after(end_date))
+            tool_params.append(tool_end)
         tool_where = f" WHERE {' AND '.join(tool_conditions)}" if tool_conditions else ""
         with self.lock, self.connect() as connection:
             tool_row = connection.execute(
@@ -1189,6 +1236,8 @@ class RunStore:
         daily: dict[str, dict[str, Any]] = {}
         for run in reversed(runs):
             day = str(run.get("created_at", ""))[:10]
+            if tz_offset and (moment := _parse_created_at(run.get("created_at"))):
+                day = (moment + timedelta(minutes=tz_offset)).strftime("%Y-%m-%d")
             bucket = daily.setdefault(day, {"date": day, "runs": 0, "tokens": 0})
             bucket["runs"] += 1
             if isinstance(run.get("usage"), dict):
@@ -2350,7 +2399,7 @@ class DeploymentManager:
             resident = sum(per_adapter.get(luid, 0.0) for luid in luids)
             handle.resident_gb = round(resident, 2)
             path = getattr(handle.process, "model_path", None)
-            host_weights = qwen4_ple_bytes(path) / 1024**3 if path is not None else 0.0
+            host_weights = (qwen4_ple_bytes(path) / 1024**3 if path is not None else 0.0) + handle.model.offload_gb
             expected = (model_size_gb(self.config, handle.model) - host_weights) * PLACEMENT_MIN_VRAM_FRACTION
             if resident >= expected or handle.busy:
                 continue
@@ -2508,6 +2557,8 @@ class DeploymentManager:
             raw = profile.get("model") or {}
             lane = self._lane(str(raw.get("lane", "")))
             model, context = self._configured_model(raw, lane.vram_gb)
+            if raw.get("ram_offload"):
+                model = self._offloaded(model, lane)
             self._validate_capacity(model, [lane])
             return [{"target": lane.key, "model": model, "lanes": [lane], "context": context, "multi": False, "workload_kind": raw.get("workload_kind")}]
 
@@ -2522,9 +2573,46 @@ class DeploymentManager:
                 raise AppError("Parallel mode must use two different lanes.")
             seen_lanes.add(lane.key)
             model, context = self._configured_model(raw, lane.vram_gb)
+            if raw.get("ram_offload"):
+                model = self._offloaded(model, lane)
             self._validate_capacity(model, [lane])
             specs.append({"target": lane.key, "model": model, "lanes": [lane], "context": context, "multi": False, "workload_kind": raw.get("workload_kind")})
         return specs
+
+    def _offloaded(self, model: ModelConfig, lane: LaneConfig) -> ModelConfig:
+        """`model`, keeping in system RAM what `lane` has no room for. Returned as it is when it fits, or cannot be
+        made to: _validate_capacity says why."""
+        if model.pin_lane and model.pin_lane != lane.key:
+            return model
+        path = resolve_model_path(self.config, model)
+        size = model_size_gb(self.config, model)
+        lane_args = getattr(lane, "extra_args", [])
+        weights = (size - offloaded_weights_gb(path, size, lane_args, model.extra_args, gpu_layers=model.gpu_layers)
+                   + self._draft_footprint_gb(model))
+        kv_gb, _note = kv_estimate(path, model.ctx_size, lane_args, model.extra_args)
+        space = lane_capacity_gb(self.config, lane)
+        if self.config.policy.vram_admission:
+            room = self._gpu_room()[lane.key]
+            space = min(space, room["total"] - room["other"] - self.config.policy.vram_headroom_gb)
+        if weights + (kv_gb or 0.0) <= space:
+            return model
+        if kv_gb is None:
+            types = cache_types_from_args(lane_args, model.extra_args)
+            kv_gb = load_plan.context_gb(load_plan.read(path), model.ctx_size, *types)
+        excess = weights + (UNKNOWN_KV_GB if kv_gb is None else kv_gb) + OFFLOAD_SPARE_GB - space
+        found = offload_to_ram(model, path, size, excess, lane_args)
+        if found is None:
+            return model
+        sample = self.sampler.latest() or {}
+        free = (sample.get("system") or {}).get("ram_available_bytes")
+        if free:  # a model already on this GPU makes way, and gives back its RAM
+            free += sum(server.get("rss_bytes") or 0 for server in sample.get("servers") or []
+                        if lane.key in (server.get("lane_keys") or []))
+        if free and found.offload_gb + RAM_SPARE_GB > free / 1024**3:
+            raise AppError(f"{model.name} would need {found.offload_gb:.1f} GB of system RAM to load on {lane.key}, and only "
+                           f"{free / 1024**3:.1f} GB is free. Close some programs, or choose a smaller model.",
+                           HTTPStatus.SERVICE_UNAVAILABLE)
+        return found
 
     def _validate_capacity(self, model: ModelConfig, lanes: list[LaneConfig]) -> None:
         """Check the model actually fits the lane(s) it's headed for: file size always,
@@ -2720,6 +2808,112 @@ class DeploymentManager:
         except AppError as exc:
             return {"fits": False, "reason": str(exc), "resolved_context_window": None}
 
+    def _gpu_room(self, max_age: float = 10.0) -> dict[str, dict[str, float]]:
+        """{lane: {total, other}} in GB: each GPU's memory, and what programs other than our own model servers hold on
+        it now. Our servers are left out because loading a model replaces them. Reading the Windows counters takes a
+        second or two, so the answer is kept for a few seconds."""
+        cached = self.__dict__.get("_gpu_room_cache")
+        if cached and time.monotonic() - cached[0] < max_age:
+            return cached[1]
+        with self.lock:
+            handles = list(self.handles.values())
+        pids = [handle.process.pid for handle in handles if handle.process.pid]
+        room = {lane.key: {"total": float(lane.vram_gb), "other": 0.0} for lane in self.config.lanes}
+        try:
+            gpu = get_host().gpu
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                adapters_job, usage_job = pool.submit(gpu.adapter_memory), pool.submit(gpu.process_adapter_memory, pids)
+                adapters, usage = adapters_job.result(), usage_job.result()
+            for lane in self.config.lanes:
+                adapter = next((item for item in adapters if lane.match.lower() in item["name"].lower()), None)
+                if adapter:
+                    ours = sum(per_adapter.get(adapter["luid"], 0.0) for per_adapter in usage.values())
+                    room[lane.key] = {"total": adapter["total_gb"], "other": max(0.0, adapter["used_gb"] - ours)}
+            if not adapters:  # Linux: only the free figure, which cannot tell our servers from other programs
+                held = {lane.key for handle in handles for lane in handle.lanes}
+                for key, free in lane_free_vram_gb(self.config, list(self.config.lanes)).items():
+                    if key not in held:
+                        room[key]["other"] = max(0.0, room[key]["total"] - free)
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - unreadable counters: plan with the configured sizes
+            print(f"[plan] could not read GPU memory: {exc}", flush=True)
+        self._gpu_room_cache = (time.monotonic(), room)
+        return room
+
+    def load_plan(self, name: str, context: int = 0, lane_key: str | None = None, multi: bool = False,
+                  tensor_split: str = "", coding: bool = False, offload: bool = False) -> dict[str, Any]:
+        """What loading `name` would take on each GPU, without loading it: how its memory divides up, how much would
+        not fit, and whether this service would go ahead. `context` 0 means the size it would choose by itself, on
+        `lane_key` when given. `offload`: what one GPU has no room for may go to system RAM."""
+        source = self._model(name)
+        path = resolve_model_path(self.config, source)
+        meta = load_plan.read(path)
+        trained = load_plan.trained_context(meta)
+        if coding and not context:
+            context = self._wider_context(name, lane_key, self.config.policy.coding_context)
+        lanes = list(self.config.lanes)
+        first = self._lane(lane_key) if lane_key else lanes[0]
+        room = self._gpu_room()
+        raw = {"model": name, **({"context_window": context} if context else {}),
+               **({"tensor_split": tensor_split} if tensor_split else {})}
+        model, chosen = self._configured_model(raw, sum(lane.vram_gb for lane in lanes) if multi else first.vram_gb)
+        lane_args = [] if multi else getattr(first, "extra_args", [])
+        types = cache_types_from_args(lane_args, model.extra_args)
+        size = model_size_gb(self.config, model)
+        host = offloaded_weights_gb(path, size, lane_args, model.extra_args, gpu_layers=model.gpu_layers)
+        weights = size - host + self._draft_footprint_gb(model)
+
+        def verdict(group: list[LaneConfig], tokens: int) -> tuple[str | None, float]:
+            """(why this service would refuse the load, or None; GB it would move to system RAM)"""
+            mode = "single_large_model" if multi else "single_gpu"
+            entry = {**raw, "context_window": tokens, **({} if multi else {"lane": group[0].key, "ram_offload": offload})}
+            try:
+                spec = self._validate_profile(mode, {"mode": mode, "model": entry})[0]
+            except AppError as exc:
+                return str(exc), 0.0
+            if self.config.policy.vram_admission:
+                for key, need in self._vram_need_gb(spec).items():
+                    available = max(0.0, room[key]["total"] - room[key]["other"])
+                    if need > available:
+                        return f"It needs {need:.1f} GB on {key}, where {available:.1f} GB can be freed.", 0.0
+            return None, spec["model"].offload_gb
+
+        def memory(lane: LaneConfig, share: float, tokens: int, moved: float = 0.0) -> dict[str, float]:
+            return load_plan.gpu_memory(room[lane.key]["total"], room[lane.key]["other"], (weights - moved) * share,
+                                        (load_plan.context_gb(meta, tokens, *types) or 0.0) * share)
+
+        def shares(group: list[LaneConfig]) -> dict[str, float]:
+            if not multi:
+                return {group[0].key: 1.0}
+            need = self._vram_need_gb({"model": model, "lanes": group, "context": chosen, "multi": True})
+            return {key: value / sum(need.values()) for key, value in need.items()}
+
+        limit = trained or load_plan.SIZES[-1]
+        targets = []
+        for group in [lanes] if multi else [[lane] for lane in lanes]:
+            part = shares(group)
+            reason, moved = verdict(group, chosen)
+
+            def comfortable(tokens: int) -> bool:
+                return (all(memory(lane, part[lane.key], tokens)["free_gb"] >= load_plan.TIGHT_GB for lane in group)
+                        and verdict(group, tokens) == (None, 0.0))
+
+            def step(tokens: int) -> dict[str, Any]:
+                refused, gb = verdict(group, tokens)
+                over = sum(memory(lane, part[lane.key], tokens, gb)["over_gb"] for lane in group)
+                return {"tokens": tokens, "over_gb": round(over, 2), "offload_gb": gb, "blocked": bool(refused)}
+
+            most = load_plan.largest(comfortable, limit)
+            steps = [step(tokens) for tokens in load_plan.size_choices(trained, chosen, most or 0)]
+            for lane in group:
+                targets.append({"lane": lane.key, "display": lane.display, **memory(lane, part[lane.key], chosen, moved),
+                                "offload_gb": moved,
+                                "blocked": reason, "largest": most, "steps": steps})
+        system = (self.sampler.latest() or {}).get("system") or {}
+        return {"model": name, "context_window": chosen, "trained_context": trained, "multi": multi,
+                "context_known": load_plan.context_gb(meta, chosen, *types) is not None, "host_gb": round(host, 2),
+                "ram_free_gb": round(system["ram_available_bytes"] / 1024**3, 1) if system.get("ram_available_bytes") else None,
+                "targets": targets}
+
     def deploy_for_client(
         self,
         model_name: str,
@@ -2751,6 +2945,8 @@ class DeploymentManager:
         context_window: int | None,
         input_tokens: int | None = None,
         max_output_tokens: int | None = None,
+        reasoning_mode: str | None = None,
+        reasoning_budget: int | None = None,
     ) -> dict[str, Any]:
         """Replace one GPU lane without stopping models on the other lanes.
 
@@ -2766,6 +2962,11 @@ class DeploymentManager:
             raw["input_tokens"] = input_tokens
         if max_output_tokens is not None:
             raw["max_output_tokens"] = max_output_tokens
+        # A client that unloaded a lane can load it again as it was, for example in Coding agent mode.
+        if reasoning_mode is not None:
+            raw["reasoning_mode"] = reasoning_mode
+        if reasoning_budget is not None:
+            raw["reasoning_budget"] = reasoning_budget
         profile = {"mode": "single_gpu", "model": raw}
         spec = self._validate_profile("single_gpu", profile)[0]
         self._check_leases([spec])
@@ -2890,12 +3091,15 @@ class DeploymentManager:
             return False
         return True
 
-    def _claim_loaded(self, source: ModelConfig, lane_key: str | None) -> tuple[str, ServerHandle] | None:
+    def _claim_loaded(self, source: ModelConfig, lane_key: str | None,
+                      context: int = 0) -> tuple[str, ServerHandle] | None:
         with self.lock:
             for target, handle in self.handles.items():
                 if handle.model.name != source.name or handle.model.path != source.path:
                     continue
                 if lane_key and lane_key not in {lane.key for lane in handle.lanes}:
+                    continue
+                if context and handle.process.ctx_size != context:
                     continue
                 if handle.process.proc is None or handle.process.proc.poll() is not None:
                     continue  # exited; the planner will replace it
@@ -2907,13 +3111,64 @@ class DeploymentManager:
         keys = {lane.key for lane in lanes}
         return [handle for handle in self.handles.values() if keys & {lane.key for lane in handle.lanes}]
 
-    def _plan_auto_load(self, requested: str, lane_key: str | None) -> tuple[dict[str, Any], list[ServerHandle]]:
+    def check_placeable(self, requested: str, lane_key: str | None, context: int = 0, offload: bool = False) -> None:
+        """Raise AppError when `requested` cannot be loaded on `lane_key` (or anywhere, when None), however empty the GPUs
+        are. Says nothing about what is loaded at the moment."""
+        raw = {"model": requested, "workload_kind": "coding_agent", **({"context_window": context} if context else {})}
+        reasons: list[str] = []
+        for lane in [self._lane(lane_key)] if lane_key else self.automatic_lanes():
+            try:
+                self._validate_profile("single_gpu", {"mode": "single_gpu", "model": {**raw, "lane": lane.key, "ram_offload": offload}})
+                return
+            except AppError as exc:
+                reasons.append(str(exc))
+        if lane_key is None and len(self.config.lanes) > 1:
+            try:
+                self._validate_profile("single_large_model", {"mode": "single_large_model", "model": raw})
+                return
+            except AppError as exc:
+                reasons.append(str(exc))
+        raise AppError(" ".join(dict.fromkeys(reasons)))
+
+    def _trained_context(self, source: ModelConfig) -> int | None:
+        try:
+            return load_plan.trained_context(load_plan.read(resolve_model_path(self.config, source)))
+        except (Exception, SystemExit):  # noqa: BLE001 - unreadable: no known limit
+            return None
+
+    def _single_lane_of(self, source: ModelConfig) -> str | None:
+        with self.lock:
+            return next((handle.lanes[0].key for handle in self.handles.values()
+                         if handle.model.name == source.name and handle.model.path == source.path
+                         and len(handle.lanes) == 1), None)
+
+    def _wider_context(self, requested: str, lane_key: str | None, wanted: int) -> int:
+        """`wanted` when this model is trained for it and has not been given a context of its own, else 0."""
+        source = self._model(requested)
+        if not wanted or source.ctx_size:
+            return 0
+        try:
+            meta = gguf_metadata(resolve_model_path(self.config, source), skip_tokenizer=True)
+        except (Exception, SystemExit):  # noqa: BLE001 - unreadable: load it the usual way
+            return 0
+        trained = meta.get(f"{meta.get('general.architecture')}.context_length")
+        if not isinstance(trained, int):
+            return 0
+        wanted = min(wanted, trained)
+        lane = self._lane(lane_key) if lane_key else max(self.config.lanes, key=lambda item: item.vram_gb)
+        _model, usual = self._configured_model({"model": requested, "workload_kind": "coding_agent"}, lane.vram_gb)
+        return wanted if wanted > usual else 0
+
+    def _plan_auto_load(self, requested: str, lane_key: str | None,
+                        context: int = 0, exact: bool = False,
+                        offload: bool = False) -> tuple[dict[str, Any], list[ServerHandle]]:
         """Choose where `requested` goes and which loaded servers must stop for it.
 
         Candidates are the lanes it fits at its default context (smallest first), or -- only
         when no single GPU can hold it -- every lane together. Preference: a free lane, then a
         lane whose occupants are idle, least recently used first. Leased lanes are skipped."""
-        raw = {"model": requested, "workload_kind": "coding_agent"}
+        raw = {"model": requested, "workload_kind": "coding_agent", **({"context_window": context} if context else {}),
+               **({"ram_offload": True} if offload else {})}
         lanes = [self._lane(lane_key)] if lane_key else sorted(self.automatic_lanes(), key=lambda lane: lane.vram_gb)
         options: list[dict[str, Any]] = []
         reasons: list[str] = []
@@ -2921,10 +3176,12 @@ class DeploymentManager:
             try:
                 spec = self._validate_profile("single_gpu", {"mode": "single_gpu", "model": {**raw, "lane": lane.key}})[0]
                 self._check_leases([spec])
+                if context and not exact:
+                    self._check_wider(spec)
                 options.append(spec)
             except AppError as exc:
                 reasons.append(f"{lane.key}: {exc}")
-        if not options and lane_key is None and len(self.automatic_lanes()) > 1 and all(getattr(l, "auto_use", True) for l in self.config.lanes):
+        if not options and (exact or not context) and lane_key is None and len(self.automatic_lanes()) > 1 and all(getattr(l, "auto_use", True) for l in self.config.lanes):
             try:
                 spec = self._validate_profile("single_large_model", {"mode": "single_large_model", "model": raw})[0]
                 self._check_leases([spec])
@@ -2985,8 +3242,9 @@ class DeploymentManager:
 
     def _refresh_profile_locked(self, requested: dict[str, str]) -> None:
         """Rebuild mode/active_profile from the handles actually loaded (caller holds self.lock)."""
-        def kind(handle: ServerHandle) -> dict[str, str]:
-            return {"workload_kind": handle.workload_kind} if handle.workload_kind else {}
+        def kind(handle: ServerHandle) -> dict[str, Any]:
+            return {**({"workload_kind": handle.workload_kind} if handle.workload_kind else {}),
+                    **({"ram_offload": True} if handle.model.offload_gb else {})}  # so a restart can load it again
 
         if "primary" in self.handles:
             handle = self.handles["primary"]
@@ -3004,7 +3262,20 @@ class DeploymentManager:
             self.mode = "idle"
             self.active_profile = None
 
-    def ensure_model(self, requested: str, lane_key: str | None = None) -> tuple[str, ServerHandle]:
+    def _check_wider(self, spec: dict[str, Any]) -> None:
+        """A context larger than usual must fit for certain; where its size cannot be computed, with room to spare."""
+        lane, model = spec["lanes"][0], spec["model"]
+        path = resolve_model_path(self.config, model)
+        lane_args = getattr(lane, "extra_args", [])
+        size = model_size_gb(self.config, model)
+        kv_gb, _note = kv_estimate(path, spec["context"], lane_args, model.extra_args)
+        need = (size - offloaded_weights_gb(path, size, lane_args, model.extra_args, gpu_layers=model.gpu_layers)
+                + self._draft_footprint_gb(model) + (UNKNOWN_KV_GB if kv_gb is None else kv_gb))
+        if need > lane_capacity_gb(self.config, lane):
+            raise AppError(f"{model.name} does not fit {lane.key} with {spec['context']} tokens of context.")
+
+    def ensure_model(self, requested: str, lane_key: str | None = None, context: int = 0,
+                     exact: bool = False, offload: bool = False) -> tuple[str, ServerHandle]:
         """Serve `requested` from the GPUs for an OpenAI-gateway request, loading it on demand.
 
         Already loaded (on `lane_key`, when given): returned as is. Otherwise it is placed per
@@ -3012,9 +3283,18 @@ class DeploymentManager:
         started when its weights + KV cache fit the VRAM the GPU reports free (_admit_vram), so
         it never lands in system RAM. A model that is serving is never stopped mid-request: if
         it stays busy past the drain timeout the caller gets 503 and should retry. The returned
-        handle is already claimed for the caller's request."""
+        handle is already claimed for the caller's request. `context`: a larger context window to
+        load with, when the model fits a GPU that way. `exact`: the person chose that size, so a model loaded with a
+        different one is loaded again, on the same GPU, and the size is never quietly changed. `offload`: the person chose
+        the GPU `lane_key`, so what it has no room for goes to system RAM."""
         source = self._model(requested)
-        found = self._claim_loaded(source, lane_key)
+        offload = offload and bool(lane_key)
+        exact = exact and context > 0
+        if exact:
+            context = min(context, self._trained_context(source) or context)
+            lane_key = lane_key or self._single_lane_of(source)
+        wanted = context if exact else 0
+        found = self._claim_loaded(source, lane_key, wanted)
         if found:
             return found
         if not self.transition_lock.acquire(timeout=self.config.project.start_timeout_seconds):
@@ -3022,14 +3302,20 @@ class DeploymentManager:
         if "_abort_drain" in self.__dict__:
             self._abort_drain.clear()  # a stale "Stop now" must not cut this swap's wait short
         try:
-            found = self._claim_loaded(source, lane_key)
+            found = self._claim_loaded(source, lane_key, wanted)
             if found:
                 return found
             if self.config.policy.kill_busy_ports:
                 # A leftover llama-server on a lane port holds VRAM no plan can use; stop it first
                 # (kill_busy_ports would do so at start anyway) so the free-VRAM check sees the truth.
                 self._reap_orphans_safely()
-            spec, victims = self._plan_auto_load(requested, lane_key)
+            wider = context if exact else self._wider_context(requested, lane_key, context)
+            try:
+                spec, victims = self._plan_auto_load(requested, lane_key, wider, exact, offload)
+            except AppError:
+                if not wider or exact:
+                    raise
+                spec, victims = self._plan_auto_load(requested, lane_key, offload=offload)
             for victim in victims:
                 victim.wait_idle(self.config.policy.drain_timeout_seconds)
             with self.lock:
@@ -3780,6 +4066,24 @@ class ApplicationState:
         self.training = TrainingStore(training_db)
         self.leases = LeaseStore(training_db)
         self.manager.lease_guard = self._lease_guard
+        self.agent_jobs = (
+            AgentJobs(data_dir / "agent_jobs.sqlite3", self._agent_job_preflight, self._agent_job_complete)
+            if self.config.project.agent_jobs_enabled else None
+        )
+        self.harness_benchmarks = (
+            HarnessBenchmarks(data_dir / "harness_benchmarks.sqlite3", self._agent_job_preflight, self._benchmark_model)
+            if self.agent_jobs is not None and (EVAL_DIR / "grade.py").is_file() else None
+        )
+        self.traffic = (Traffic(data_dir, self._server_pids) if self.config.project.internet_traffic_enabled else None)
+        studio = Path(__file__).resolve().parent
+        self.coding_agent = (
+            CodingAgent(data_dir, validate=self._coding_agent_validate, prepare=self._coding_agent_prepare,
+                        complete=self._coding_agent_complete, record_tool=self._coding_agent_record_tool,
+                        relay=self._coding_agent_relay, window=self._coding_agent_window,
+                        traffic=self.traffic.follow if self.traffic else None,
+                        protected=(studio,), private=(data_dir, studio / "dual_gpu_setup", studio / "static"))
+            if self.config.project.coding_agent_enabled else None
+        )
         windows_reader, _why = WindowsGpuReader.try_create() if sys.platform == "win32" else (None, None)
         self.hardware_log = HardwareLog(
             self.training, self.host_os, self.hardware_lane_context, host_sensors=make_host_sensors(data_dir),
@@ -3828,6 +4132,353 @@ class ApplicationState:
             release_lane=lambda _lease: self.leases.release_holder(holder),
             on_done=lambda job, _outcomes: select_best(self.training, job["run_id"], settings, apply=True),
         )
+
+    def _agent_job_handle(self, target: dict[str, Any]) -> ServerHandle:
+        lane = self.manager._lane(target["lane"])
+        handle = self.manager.handles.get(lane.key)
+        if handle is None or len(handle.lanes) != 1 or handle.lanes[0].key != lane.key:
+            raise AppError(f"Load {target['model']} on the {lane.key} lane before running this job.", HTTPStatus.CONFLICT)
+        if target["model"] != handle.model.name:
+            raise AppError(f"{lane.key} currently serves {handle.model.name}. Select that model or load {target['model']}.",
+                           HTTPStatus.CONFLICT)
+        if target.get("context_window", handle.process.ctx_size) != handle.process.ctx_size:
+            raise AppError(f"{lane.key} is loaded with a {handle.process.ctx_size}-token context. Reload it for a different context.",
+                           HTTPStatus.CONFLICT)
+        return handle
+
+    def _agent_job_preflight(self, request: dict[str, Any]) -> None:
+        project_id = request.get("project_id")
+        if project_id and self.store.get_project(project_id) is None:
+            raise AppError(f"Unknown project_id: {project_id}", HTTPStatus.NOT_FOUND)
+        with self.manager.lock:
+            for target in (request, request.get("reviewer")):
+                if target is None:
+                    continue
+                handle = self._agent_job_handle(target)
+                self._lease_guard({target["lane"]})
+                effort = target.get("reasoning_effort", "default")
+                if effort != "default":
+                    self.chat._coding_request(handle, {"reasoning_effort": effort})
+
+    @contextmanager
+    def _reserve_agent_job_handle(self, target: dict):
+        lane = target["lane"]
+        with ExitStack() as serving:
+            with self.manager.lock:
+                if self.manager.transition_lock.locked():
+                    raise JobError("A model deployment is changing. Retry once the lanes are ready.", HTTPStatus.CONFLICT)
+                try:
+                    handle = self._agent_job_handle(target)
+                    self._lease_guard({lane})
+                except AppError as exc:
+                    raise JobError(str(exc), exc.status) from exc
+                endpoint = urlparse(handle.process.base_url)
+                if endpoint.hostname not in LOOPBACK_HOSTS or endpoint.scheme != "http":
+                    raise JobError(f"The model on {lane} has no local inference endpoint.")
+                if handle.busy:
+                    raise JobError(f"{lane} is serving another request. Retry when the lane is free.", HTTPStatus.CONFLICT)
+                serving.enter_context(handle.serving())
+            yield handle
+
+    @contextmanager
+    def _benchmark_model(self, target: dict):
+        with self._reserve_agent_job_handle(target) as handle:
+            yield {"endpoint": handle.process.base_url, "model": handle.model.name,
+                   "context_window": handle.process.ctx_size, "slot": 0 if handle.warm_slot() is not None else None}
+
+    def _agent_job_complete(self, target: dict, messages: list[dict], timeout: float, max_tokens: int) -> tuple[str, dict]:
+        lane = target["lane"]
+        started = time.monotonic()
+        try:
+            with self._reserve_agent_job_handle(target) as handle:
+                payload = {"model": handle.model.name, "messages": messages, "max_tokens": max_tokens,
+                           "temperature": 0.2, "stream": False, "response_format": {"type": "json_object"}}
+                effort = target.get("reasoning_effort", "default")
+                if effort != "default":
+                    payload, _ = self.chat._coding_request(handle, {**payload, "reasoning_effort": effort})
+                backend = self.chat._post_json(f"{handle.process.base_url}/v1/chat/completions",
+                                               handle.pin_serving_slot(payload), timeout)
+        except AppError as exc:
+            raise JobError(str(exc), exc.status) from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise JobError(f"Local inference on {lane} failed: {exc}") from exc
+
+        choice = (backend.get("choices") or [{}])[0]
+        output = (choice.get("message") or {}).get("content")
+        if choice.get("finish_reason") == "length" or not isinstance(output, str) or not output.strip():
+            raise JobError(f"The model on {lane} returned no complete JSON response.")
+        elapsed = time.monotonic() - started
+        usage = self.chat._normalize_usage(backend)
+        return output, {"lane": lane, "model": handle.model.name, "context_window": handle.process.ctx_size,
+                        "usage": usage, "timing": self.chat._normalize_timing(backend, usage, elapsed)}
+
+    def agent_compatibility(self) -> list[dict]:
+        models = []
+        policy = self.config.policy
+        with self.manager.lock:
+            leased = self.leases.lane_holders()
+            for lane in self.config.lanes:
+                handle = self.manager.handles.get(lane.key)
+                if handle is None or len(handle.lanes) != 1 or handle.lanes[0].key != lane.key:
+                    continue
+                mode = handle.model.reasoning_mode or policy.reasoning_mode
+                budget = handle.model.reasoning_budget
+                if budget is None:
+                    budget = policy.reasoning_budget
+                efforts = handle.reasoning_capabilities(self.config)["efforts"] if mode != "off" and budget == -1 else ["default"]
+                models.append({"lane": lane.key, "vram_gb": lane.vram_gb, "model": handle.model.name,
+                               "context_window": handle.process.ctx_size, "busy": handle.busy or lane.key in leased,
+                               "reasoning_efforts": efforts})
+        return models
+
+    def _thinking_choices(self, model: ModelConfig) -> list[str]:
+        try:
+            return thinking_choices(model_reasoning(resolve_model_path(self.config, model)))
+        except (Exception, SystemExit):  # noqa: BLE001 - an unreadable file simply offers no levels
+            return ["default"]
+
+    def _server_pids(self) -> list[int]:
+        processes = [handle.process.proc for handle in list(self.manager.handles.values())]
+        return [process.pid for process in processes if process is not None]
+
+    def _coding_agent_validate(self, options: dict[str, Any]) -> None:
+        for role, target in (("", options), ("Reviewer: ", options.get("reviewer"))):
+            if not target or (role and not options.get("verify", True)):
+                continue
+            model = self.manager._model(target["model"])
+            lane = target.get("lane") or None
+            if lane:
+                self.manager._lane(lane)
+                self._lease_guard({lane})
+            effort = target.get("reasoning_effort", "default")
+            if effort != "default":
+                choices = self._thinking_choices(model)
+                if effort not in choices:
+                    raise AppError(f"{model.name} has no thinking level '{effort}'. Available: {', '.join(choices)}.")
+            context = target.get("context_window") or 0
+            with self.manager.lock:
+                sizes = [h.process.ctx_size for h in self.manager.handles.values()
+                         if h.model.name == model.name and (not lane or lane in {l.key for l in h.lanes})]
+            if sizes and (not context or context in sizes):
+                continue
+            if not self.config.policy.auto_load_models:
+                if sizes:
+                    raise AppError(f"{role}{model.name} is loaded with {sizes[0]:,} tokens of context. Choose the Automatic "
+                                   "size to use it as it is (automatic loading is turned off).", HTTPStatus.CONFLICT)
+                raise AppError(f"{role}Load {model.name} first (automatic loading is turned off).", HTTPStatus.CONFLICT)
+            try:  # find out now, not after an hour of work, that a model can never be loaded there
+                self.manager.check_placeable(target["model"], lane, context, offload=bool(lane))
+            except AppError as exc:
+                raise AppError(f"{role}{exc}") from exc
+
+    def _coding_agent_prepare(self, root: Path, request: dict[str, Any]) -> dict[str, Any]:
+        """Attribute a session to a project without ever rewriting an existing project record."""
+        project_id = request.get("project_id")
+        if project_id:
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise AppError(f"Unknown project_id: {project_id}", HTTPStatus.NOT_FOUND)
+        else:
+            project = next((p for p in self.store.projects() if p.get("repo_path") and Path(p["repo_path"]) == root), None)
+            project = project or self.store.get_project(root.name) or self.store.upsert_project(root.name, repo_path=str(root))
+        session = self.store.create_agent_session(project["id"], "developer", CODING_SOURCE)
+        return {"project_id": project["id"], "agent_session_id": session["id"]}
+
+    def _coding_agent_record_tool(self, meta: dict[str, Any], event: dict[str, Any]) -> None:
+        self.store.record_tool_event({"project_id": meta["project_id"], "session_id": meta["agent_session_id"], **event})
+
+    def _coding_agent_reasoning(self, handle: ServerHandle, effort: str,
+                                payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        policy = self.config.policy
+        budget = handle.model.reasoning_budget if handle.model.reasoning_budget is not None else policy.reasoning_budget
+        mode = handle.model.reasoning_mode or policy.reasoning_mode
+        capabilities = handle.reasoning_capabilities(self.config)
+        details = {"effort": effort, "budget_tokens": None, "capability_source": capabilities.get("source"),
+                   "output_limit_tokens": payload.get("max_tokens"), "server_budget_tokens": budget}
+        if effort == "off" and "off" not in capabilities["efforts"]:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            return payload, {**details, "effective_effort": "none", "budget_policy": "disabled"}
+        if budget == -1 and mode != "off":
+            if (payload.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
+                # A harness turns thinking off for its own requests, such as summarizing a full context, and some
+                # templates (Qwen 4) refuse "off" next to an effort. This also keeps the model's default effort out.
+                payload["reasoning_effort"] = "default"
+            elif effort != "default":
+                payload["reasoning_effort"] = effort
+            return self.chat._coding_request(handle, payload)
+        if effort != "default":
+            raise AppError(f"{handle.model.name} on {handle.target} was loaded with a fixed thinking budget. Reload it "
+                           "in Coding agent mode, or unload it so the agent can load it, to choose a thinking level.")
+        return payload, {**details, "effective_effort": None, "budget_tokens": budget, "budget_policy": "server_budget"}
+
+    def _coding_agent_complete(self, target: dict[str, Any], build_prompt: Any, tools: list[dict[str, Any]],
+                               on_delta: Any, cancel: threading.Event, meta: dict[str, Any]) -> dict[str, Any]:
+        """One model turn of Studio's own coding agent."""
+        def request(context: int) -> dict[str, Any]:
+            messages, max_tokens = build_prompt(context)
+            return {"messages": messages, "tools": tools, "tool_choice": "auto", "stream": True,
+                    "stream_options": {"include_usage": True}, "temperature": 0.2, "top_p": 0.95,
+                    "max_tokens": max_tokens}
+
+        return self._coding_agent_turn(target, request, cancel, meta,
+                                       lambda url, payload: stream_chat(url, payload, on_delta, cancel))
+
+    def _coding_agent_relay(self, target: dict[str, Any], api: str, body: dict[str, Any], on_delta: Any,
+                            cancel: threading.Event, meta: dict[str, Any], raw: Any) -> dict[str, Any]:
+        """One model turn of another harness: its request as it is, and the reply's stream back to it."""
+        return self._coding_agent_turn(target, lambda _context: dict(body), cancel, meta,
+                                       lambda url, payload: stream_chat(url, payload, on_delta, cancel,
+                                                                        anthropic=api == "anthropic", raw=raw))
+
+    def _coding_agent_window(self, target: dict[str, Any]) -> int:
+        """Load a harness's model if need be, and say how much context it has."""
+        _key, handle = self._coding_agent_model(target)
+        with handle.serving(claimed=True):
+            return handle.process.ctx_size
+
+    def _coding_agent_model(self, target: dict[str, Any]) -> tuple[str, ServerHandle]:
+        """The loaded model, claimed for one request."""
+        lane = target.get("lane") or None
+        if lane:
+            self._lease_guard({lane})
+        if self.config.policy.auto_load_models:
+            chosen = target.get("context_window") or 0  # 0: the person left the size to us
+            return self.manager.ensure_model(  # returned already claimed
+                target["model"], lane, context=chosen or self.config.policy.coding_context, exact=bool(chosen), offload=bool(lane))
+        found = self.manager._claim_loaded(self.manager._model(target["model"]), lane)
+        if not found:
+            raise AppError(f"Load {target['model']} first (automatic loading is turned off).", HTTPStatus.CONFLICT)
+        return found
+
+    def _coding_agent_turn(self, target: dict[str, Any], request: Any, cancel: threading.Event, meta: dict[str, Any],
+                           send: Any) -> dict[str, Any]:
+        """One model turn, recorded like every other run, with source = coding_agent. `request(context)` is what to
+        send, and `send(url, payload)` sends it."""
+        key, handle = self._coding_agent_model(target)
+        with handle.serving(claimed=True) as concurrent:  # a deployment change waits for this request
+            self._lease_guard({item.key for item in handle.lanes})
+            context = handle.process.ctx_size
+            payload: dict[str, Any] = {**request(context), "model": handle.model.name}
+            messages, tools = payload.get("messages") or [], payload.get("tools") or []
+            payload, reasoning = self._coding_agent_reasoning(handle, target.get("reasoning_effort", "default"), payload)
+            run_id = str(uuid.uuid4())
+            model_path = getattr(handle.process, "model_path", None) or resolve_model_path(self.config, handle.model)
+            record = {
+                "id": run_id, "created_at": utc_now(), "project_id": meta["project_id"],
+                "agent_session_id": meta["agent_session_id"], "agent_role": meta["role"], "model_name": handle.model.name,
+                "target": key, "workload_kind": "coding_agent",
+            }
+            self.store.begin_run({
+                **record, "source": CODING_SOURCE, "task_label": CODING_SOURCE,
+                "deployment_id": self.manager.deployment_id, "mode": self.manager.mode, "model_path": str(model_path),
+                "lane_keys": [item.key for item in handle.lanes], "device": handle.process.device,
+                "context_window": context, "reasoning_budget": handle.model.reasoning_budget,
+                # Same rule as the gateway: no prompt text in the metrics database. The full transcript is kept
+                # in coding_agent.sqlite3 (and in the chat archive when that is on).
+                "request": {**{k: v for k, v in payload.items() if k not in ("messages", "tools", "system")},
+                            "messages": [{"role": m.get("role"), "content_redacted": True,
+                                          "content_characters": len(str(m.get("content") or ""))} for m in messages],
+                            "tool_names": [(item.get("function") or item).get("name") for item in tools]},
+                "configuration": {
+                    "app_version": APP_VERSION, "source": CODING_SOURCE, "coding_session_id": meta["session_id"],
+                    "harness": meta.get("harness", coding_harness.STUDIO),
+                    "endpoint": handle.process.base_url, "device": handle.process.device,
+                    "lanes": [asdict(item) for item in handle.lanes], "runtime": handle.runtime(),
+                    "reasoning": reasoning, "inference_settings": getattr(handle.process, "benchmark_settings", None),
+                },
+            })
+            baseline = self.manager.sampler.latest()
+            started = time.monotonic()
+            try:
+                reply = send(handle.process.base_url, handle.pin_serving_slot(dict(payload)))
+            except BaseException as exc:
+                status = "cancelled" if isinstance(exc, Cancelled) else "failed"
+                samples = self.chat._sample_window(started, baseline)
+                failure = {"status": status, "usage": {},
+                           "timing": {"end_to_end_duration_ms": round((time.monotonic() - started) * 1000, 2)},
+                           "resources": self.chat._resource_summary(samples, key),
+                           "error_text": None if status == "cancelled" else str(exc)}
+                self.store.finish_run(run_id, failure)
+                self.store.save_samples(run_id, samples, started)
+                if self.chat.history.enabled:
+                    self.chat.history.enqueue({**record, **failure, "request": payload, "messages": messages, "tools": tools})
+                raise
+            elapsed = time.monotonic() - started
+            backend, marks = reply.pop("backend"), reply.pop("marks")
+            tool_calls = [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in reply["tool_calls"]]
+            usage = self.chat._normalize_usage(backend)
+            usage.update(self.chat._tool_call_stats(tool_calls))
+            timing = self.chat._normalize_timing(backend, usage, elapsed)
+
+            def millis(name: str) -> float | None:
+                return round(marks[name] * 1000, 2) if name in marks else None
+
+            timing["time_to_first_token_ms"] = millis("first_token")
+            timing["time_to_first_visible_token_ms"] = millis("first_visible")
+            writing = elapsed - marks.get("first_token", elapsed)
+            if timing.get("tokens_per_second") is None and usage.get("output_tokens") and writing > 0:
+                # llama-server leaves its own timings out of Anthropic replies
+                timing["tokens_per_second"] = round(usage["output_tokens"] / writing, 2)
+            if "reasoning_start" in marks:
+                timing["reasoning_duration_ms"] = round((marks["reasoning_end"] - marks["reasoning_start"]) * 1000, 2)
+                timing["reasoning_duration_source"] = "observed_stream_span"
+            timing["concurrent_requests_at_start"] = concurrent
+            samples = self.chat._sample_window(started, baseline)
+            resources = self.chat._resource_summary(samples, key)
+            final = {"status": "completed", "finish_reason": reply["finish_reason"], "usage": usage, "timing": timing,
+                     "resources": resources, "backend_response": backend, "reasoning": reasoning}
+            self.store.finish_run(run_id, final)
+            self.chat._record_context(handle, run_id, payload, None, final, project_id=meta["project_id"],
+                                      session_id=meta["agent_session_id"])
+            self.store.save_samples(run_id, samples, started)
+            if self.chat.history.enabled:
+                self.chat.history.enqueue({
+                    **record, "status": "completed", "usage": usage, "timing": timing, "resources": resources,
+                    "finish_reason": reply["finish_reason"], "request": payload, "messages": messages, "tools": tools,
+                    "output_text": reply["content"] or None, "reasoning_text": reply["reasoning"] or None,
+                    "tool_calls": tool_calls,
+                })
+            self.chat.usage.record(meta["project_id"], CODING_SOURCE, usage.get("input_tokens"), usage.get("output_tokens"))
+        return {**reply, "run_id": run_id, "model": handle.model.name, "lane": key, "context_window": context,
+                "usage": {k: usage.get(k) for k in ("input_tokens", "cached_input_tokens", "output_tokens",
+                                                    "thinking_tokens", "thinking_tokens_estimated")},
+                "timing": {k: timing.get(k) for k in ("end_to_end_duration_ms", "tokens_per_second",
+                                                      "prefill_tokens_per_second", "time_to_first_token_ms")}}
+
+    def coding_comparison(self, *scope: Any) -> list[dict[str, Any]]:
+        if self.coding_agent is None:
+            return []
+        agent = self.coding_agent
+        runs = self.store._dashboard_runs(*scope, source=CODING_SOURCE)
+        displays = {lane.key: lane.display for lane in self.config.lanes}
+        return [{**row, "gpu": displays.get(row["target"], row["target"]), "harness": coding_harness.name_of(row["harness"])}
+                for row in coding_compare.compare(runs, agent.reviews(), agent.harnesses())] if runs else []
+
+    def coding_agent_overview(self) -> dict[str, Any]:
+        models = []
+        for item in self.manager.catalog()["models"]:
+            reasoning = item.get("coding_reasoning") or {}
+            models.append({"id": item["id"], "display_name": item.get("display_name") or item["id"],
+                           "size_gb": item.get("size_gb"), "exists": item.get("exists"),
+                           "harness": coding_harness.prefers(item["id"]),
+                           "thinking": thinking_choices(reasoning), "default_thinking": reasoning.get("default_effort")})
+        leased = self.leases.lane_holders()
+        lanes = []
+        with self.manager.lock:
+            for lane in self.config.lanes:
+                handle = next((h for h in self.manager.handles.values() if lane.key in {l.key for l in h.lanes}), None)
+                loaded_id = None
+                if handle is not None:
+                    loaded_id = next((key for key, model in self.manager.models_by_id.items()
+                                      if model.name == handle.model.name and model.path == handle.model.path), None)
+                lanes.append({"key": lane.key, "display": lane.display, "vram_gb": lane.vram_gb,
+                              "model": handle.model.name if handle else None, "model_id": loaded_id,
+                              "context_window": handle.process.ctx_size if handle else None,
+                              "busy": bool(handle and handle.busy), "leased": lane.key in leased})
+        return {"enabled": self.coding_agent is not None, "auto_load": self.config.policy.auto_load_models,
+                "models": models, "lanes": lanes, "command_modes": COMMAND_MODES,
+                "coding_context": self.config.policy.coding_context, "harnesses": coding_harness.catalog(),
+                "sessions": self.coding_agent.recent() if self.coding_agent else []}
 
     def _lease_guard(self, lanes: set[str]) -> None:
         conflicts = self.leases.conflicts(lanes)
@@ -3911,15 +4562,25 @@ class ApplicationState:
         except Exception as exc:  # noqa: BLE001
             print(f"[checkpoints] rescan failed: {exc}", flush=True)
         self.hardware.start()
+        if self.traffic is not None:
+            self.traffic.start()
         self.kernel_faults.start()
         if self.eval_worker is not None:
             self.eval_worker.start()
 
     def close(self) -> None:
         """Flush and stop the background usage/history writers (connections + threads)."""
+        self.stop_managed_jobs()
+        if self.traffic is not None:
+            self.traffic.close()
         self.context.close()
         self.usage.close()
         self.history.close()
+
+    def stop_managed_jobs(self) -> None:
+        for jobs in (self.agent_jobs, self.harness_benchmarks, self.coding_agent):
+            if jobs is not None:
+                jobs.stop()
 
     def context_status(self):
         if not self.context.enabled:
@@ -3966,6 +4627,7 @@ class ApplicationState:
             "status": self.manager.status(),
             "runs": self.store.recent(20),
             "projects": self.store.projects(),
+            "agent_jobs_enabled": self.agent_jobs is not None,
             "coding_presets": {
                 "temperature": 0.2,
                 "top_p": 0.95,
@@ -4271,6 +4933,42 @@ class RequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path == TRAFFIC_PATH or path == CODING_AGENT_PATH or path.startswith(CODING_AGENT_PATH + "/"):
+            try:
+                if path == TRAFFIC_PATH:
+                    self._traffic_api(query)
+                else:
+                    self._coding_api(path, query)
+            except (AppError, AgentError) as exc:
+                self._send_json(exc.status, {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            return
+        if path in ("/static/agent-panels.js", "/static/coding-agent.js", "/static/load-planner.js",
+                    "/static/internet-traffic.js"):
+            asset = Path(__file__).resolve().parent / "static" / path.rsplit("/", 1)[1]
+            if asset.is_file():
+                self._send_bytes(HTTPStatus.OK, asset.read_bytes(), "text/javascript; charset=utf-8")
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboard panel script not found."})
+            return
+        if path.startswith("/static/three/"):
+            name = path.removeprefix("/static/three/")
+            if name in THREE_STATIC:
+                asset = Path(__file__).resolve().parent / "static" / "three" / name
+                if asset.is_file():
+                    self._send_bytes(HTTPStatus.OK, asset.read_bytes(), "text/javascript; charset=utf-8")
+                    return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Three.js preview resource not found."})
+            return
+        if (path in AGENT_DISCOVERY_PATHS or path.startswith("/api/harnesses/")
+                or path == HARNESS_BENCHMARKS_PATH or path.startswith(HARNESS_BENCHMARKS_PATH + "/")
+                or path == "/api/agent-jobs" or path.startswith("/api/agent-jobs/")):
+            try:
+                self._agent_api(path)
+            except (AppError, JobError) as exc:
+                self._send_json(exc.status, {"error": str(exc)})
+            return
         if path == "/":
             self._send_bytes(HTTPStatus.OK, dashboard_html().encode("utf-8"), "text/html; charset=utf-8")
             return
@@ -4293,6 +4991,22 @@ class RequestHandler(BaseHTTPRequestHandler):
                     "transitioning": manager.transition_lock.locked(),
                 },
             )
+            return
+        if path == "/api/load-plan":
+            def option(key: str) -> str:
+                return (query.get(key) or [""])[0].strip()
+            try:
+                context = int(option("context") or 0)
+                if context < 0 or context > 16_777_216:
+                    raise ValueError
+                plan = self.server.app_state.manager.load_plan(
+                    option("model"), context, option("lane") or None, option("multi") == "1", option("tensor_split"),
+                    option("coding") == "1", option("offload") == "1")
+                self._send_json(HTTPStatus.OK, plan)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "context must be a whole number of tokens."})
+            except (AppError, RuntimeError, SystemExit) as exc:
+                self._send_json(getattr(exc, "status", HTTPStatus.BAD_REQUEST), {"error": str(exc)})
             return
         if path == "/api/service":
             try:
@@ -4317,14 +5031,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 {"error": "start_date and end_date must be YYYY-MM-DD."})
                 return
             try:
+                tz_offset = int((query.get("tz_offset") or ["0"])[0])
+                if abs(tz_offset) > 14 * 60:
+                    raise ValueError
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "tz_offset is minutes east of UTC."})
+                return
+            try:
                 host_os = normalize_os((query.get("os") or [None])[0])
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             state = self.server.app_state
             self._send_json(HTTPStatus.OK, self._cached(
-                f"dashboard:{project_id}:{workload_kind}:{start_date}:{end_date}:{host_os}", 5.0,
-                lambda: state.store.dashboard(project_id, workload_kind, start_date, end_date, host_os)))
+                f"dashboard:{project_id}:{workload_kind}:{start_date}:{end_date}:{host_os}:{tz_offset}", 5.0,
+                lambda: {**state.store.dashboard(project_id, workload_kind, start_date, end_date, host_os, tz_offset),
+                         "coding_models": state.coding_comparison(
+                             project_id, workload_kind, start_date, end_date, host_os, tz_offset)}))
             return
         if path == "/api/context":
             arg = lambda key: (query.get(key) or [None])[0]
@@ -4379,7 +5102,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             project_id = (query.get("project_id") or [None])[0]
             workload_kind = (query.get("workload_kind") or [None])[0]
-            filters = {name: (query.get(name) or [None])[0] for name in ("status", "mode", "search")}
+            filters = {name: (query.get(name) or [None])[0] for name in ("status", "mode", "search", "source")}
             store = self.server.app_state.store
             self._send_json(
                 HTTPStatus.OK,
@@ -4500,6 +5223,15 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if (path == "/api/agent-jobs" or path.startswith("/api/agent-jobs/")
+                    or path == HARNESS_BENCHMARKS_PATH or path.startswith(HARNESS_BENCHMARKS_PATH + "/")):
+                self._require_json_content_type()
+                self._agent_api(path, self._read_json())
+                return
+            if path.startswith(CODING_AGENT_PATH + "/"):
+                self._require_json_content_type()
+                self._coding_api(path, {}, self._read_json())
+                return
             if path in JSON_ONLY_CONTROL_POSTS:
                 self._require_json_content_type()  # a web page cannot trigger these with a blind form POST
             payload = self._read_json()
@@ -4577,12 +5309,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                 context_window = payload.get("context_window")
                 input_tokens = payload.get("input_tokens")
                 max_output_tokens = payload.get("max_output_tokens")
+                reasoning_mode = payload.get("reasoning_mode")
+                reasoning_budget = payload.get("reasoning_budget")
                 result = self.server.app_state.manager.deploy_lane_for_client(
                     str(payload.get("model", "")),
                     str(payload.get("lane", "")),
                     int(context_window) if context_window is not None else None,
                     int(input_tokens) if input_tokens is not None else None,
                     int(max_output_tokens) if max_output_tokens is not None else None,
+                    str(reasoning_mode) if reasoning_mode is not None else None,
+                    int(reasoning_budget) if reasoning_budget is not None else None,
                 )
             elif path == "/api/clients/check_fit":
                 context_window = payload.get("context_window")
@@ -4617,7 +5353,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
             self._send_json(HTTPStatus.OK, result)
-        except AppError as exc:
+        except (AppError, JobError, AgentError) as exc:
             self._send_json(exc.status, {"error": str(exc)})
         except TrainingError as exc:
             self._send_json(exc.status, {"error": str(exc)})
@@ -4637,6 +5373,144 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json(exc.status, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _own_dashboard(self, what: str) -> None:
+        """Refuse everything but this computer's own dashboard: a loopback client, a loopback Host (no DNS rebinding) and,
+        when a browser sends an Origin, this very server -- not another page on localhost, such as an app the agent has
+        just built."""
+        host = self.headers.get("Host") or ""
+        try:
+            hostname = urlparse("//" + host).hostname
+        except ValueError:
+            hostname = None
+        origin = self.headers.get("Origin")
+        if (self.client_address[0] not in LOOPBACK_HOSTS or hostname not in LOOPBACK_HOSTS
+                or (origin is not None and origin.lower() != f"http://{host}".lower())):
+            raise AgentError(f"{what} is available to its own dashboard on localhost only.", HTTPStatus.FORBIDDEN)
+
+    def _traffic_api(self, query: dict[str, list[str]]) -> None:
+        self._own_dashboard("The internet traffic history")
+        traffic = self.server.app_state.traffic
+        if traffic is None:
+            raise AgentError("Off. Set project.internet_traffic_enabled = true and restart.",
+                             HTTPStatus.SERVICE_UNAVAILABLE)
+
+        def given(name: str) -> str:
+            return (query.get(name) or [""])[0]
+
+        self._send_json(HTTPStatus.OK, traffic.history(
+            since=given("since"), search=given("q"), source=given("source"),
+            before=int(given("before")) if given("before").isdigit() else 0))
+
+    def _coding_api(self, path: str, query: dict[str, list[str]], payload: dict | None = None) -> None:
+        """The coding agent writes files and runs approved commands, so it answers this computer's own dashboard only."""
+        self._own_dashboard("The coding agent")
+        state = self.server.app_state
+        agent = state.coding_agent
+        if path == CODING_AGENT_PATH and payload is None:
+            self._send_json(HTTPStatus.OK, state.coding_agent_overview())
+            return
+        if agent is None:
+            raise AgentError("The coding agent is disabled. Set project.coding_agent_enabled = true and restart.",
+                             HTTPStatus.SERVICE_UNAVAILABLE)
+        parts = path.removeprefix(CODING_AGENT_PATH + "/").split("/")
+        route = ("GET" if payload is None else "POST", len(parts), parts[2] if len(parts) == 3 else "")
+        if parts[0] != "sessions":
+            route = ("", 0, "")
+        if route == ("POST", 1, ""):
+            self._send_json(HTTPStatus.ACCEPTED, agent.start(payload))
+        elif route == ("GET", 2, ""):
+            after = (query.get("after") or ["0"])[0]
+            self._send_json(HTTPStatus.OK, agent.get(parts[1], int(after) if after.isdigit() else 0))
+        elif route == ("GET", 3, "tree"):
+            self._send_json(HTTPStatus.OK, agent.tree(parts[1]))
+        elif route == ("GET", 3, "file"):
+            self._send_json(HTTPStatus.OK, agent.read(parts[1], (query.get("path") or [""])[0]))
+        elif route == ("POST", 3, "messages"):
+            self._send_json(HTTPStatus.ACCEPTED, agent.follow_up(parts[1], payload))
+        elif route == ("POST", 3, "cancel"):
+            self._send_json(HTTPStatus.OK, agent.cancel(parts[1]))
+        elif route == ("POST", 3, "approve"):
+            self._send_json(HTTPStatus.OK, agent.approve(parts[1], payload))
+        elif route == ("POST", 3, "commands"):
+            self._send_json(HTTPStatus.OK, agent.set_commands(parts[1], payload))
+        elif route == ("POST", 3, "undo"):
+            self._send_json(HTTPStatus.OK, agent.undo(parts[1]))
+        else:
+            raise AgentError("Coding agent route not found.", HTTPStatus.NOT_FOUND)
+
+    def _agent_api(self, path: str, payload: dict | None = None) -> None:
+        try:
+            host = urlparse("//" + (self.headers.get("Host") or "")).hostname
+        except ValueError:
+            host = None
+        if self.client_address[0] not in LOOPBACK_HOSTS or host not in LOOPBACK_HOSTS:
+            raise JobError("Managed agent APIs are available on localhost only.", HTTPStatus.FORBIDDEN)
+        state = self.server.app_state
+        jobs = state.agent_jobs
+        if path == HARNESS_BENCHMARKS_PATH or path.startswith(HARNESS_BENCHMARKS_PATH + "/"):
+            self._benchmark_api(state.harness_benchmarks, path, payload)
+            return
+        if path == "/api/harnesses":
+            self._send_json(HTTPStatus.OK, {"harnesses": harnesses(jobs is not None)})
+            return
+        if path.startswith("/api/harnesses/"):
+            harness_id = path.removeprefix("/api/harnesses/")
+            match = next((item for item in harnesses(jobs is not None) if item["id"] == harness_id), None)
+            if match is None:
+                raise JobError("Harness not found.", HTTPStatus.NOT_FOUND)
+            self._send_json(HTTPStatus.OK, match)
+            return
+        if path == "/api/skills":
+            self._send_json(HTTPStatus.OK, {"skills": skills()})
+            return
+        if path == "/api/model-harness-compatibility":
+            self._send_json(HTTPStatus.OK, {"harness": "studio", "enabled": jobs is not None,
+                                           "loaded_models": state.agent_compatibility() if jobs is not None else []})
+            return
+        if jobs is None:
+            raise JobError("Managed agent jobs are disabled. Set project.agent_jobs_enabled = true and restart.",
+                           HTTPStatus.SERVICE_UNAVAILABLE)
+        if path == "/api/agent-jobs":
+            if payload is None:
+                self._send_json(HTTPStatus.OK, {"jobs": jobs.recent()})
+            else:
+                self._send_json(HTTPStatus.ACCEPTED, jobs.submit(payload))
+            return
+        parts = path.removeprefix("/api/agent-jobs/").split("/")
+        if len(parts) == 1 and payload is None:
+            self._send_json(HTTPStatus.OK, jobs.get(parts[0]))
+        elif len(parts) == 2 and parts[1] == "cancel" and payload is not None:
+            self._send_json(HTTPStatus.OK, jobs.cancel(parts[0]))
+        elif len(parts) == 2 and parts[1] == "artifact" and payload is None:
+            asset = jobs.artifact(parts[0]).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self._write_common_headers()
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="asset.mjs"')
+            self.send_header("Content-Length", str(len(asset)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(asset)
+        else:
+            raise JobError("Agent job route not found.", HTTPStatus.NOT_FOUND)
+
+    def _benchmark_api(self, jobs, path: str, payload: dict | None) -> None:
+        if jobs is None:
+            raise JobError("Harness benchmarks require the local evaluation dataset and project.agent_jobs_enabled = true.",
+                           HTTPStatus.SERVICE_UNAVAILABLE)
+        if path == HARNESS_BENCHMARKS_PATH:
+            self._send_json(HTTPStatus.OK if payload is None else HTTPStatus.ACCEPTED,
+                            jobs.catalog() if payload is None else jobs.submit(payload))
+            return
+        parts = path.removeprefix(HARNESS_BENCHMARKS_PATH + "/").split("/")
+        if len(parts) == 1 and payload is None:
+            self._send_json(HTTPStatus.OK, jobs.get(parts[0]))
+        elif len(parts) == 2 and parts[1] == "cancel" and payload is not None:
+            self._send_json(HTTPStatus.OK, jobs.cancel(parts[0]))
+        else:
+            raise JobError("Harness benchmark route not found.", HTTPStatus.NOT_FOUND)
 
     def _leases_api(self, method: str, path: str, query: dict[str, list[str]], payload: dict[str, Any]) -> dict[str, Any]:
         """GET /api/leases | POST /api/leases | POST /api/leases/{id}/renew|preempt | DELETE /api/leases/{id}.
@@ -5623,8 +6497,17 @@ def main() -> int:
         from dual_gpu_setup.training.db import SCHEMA_VERSION
 
         label = f"pre-v{APP_VERSION}-s{SCHEMA_VERSION}"
-        for name in ("chatbot.sqlite3", "chat_history.sqlite3", "project_usage.sqlite3", "training.sqlite3"):
-            result = datasafe.backup_sqlite(data_dir / name, data_dir / "backups", label)
+        database_names = ["chatbot.sqlite3", "chat_history.sqlite3", "project_usage.sqlite3", "training.sqlite3"]
+        for name in ("agent_jobs.sqlite3", "harness_benchmarks.sqlite3", "coding_agent.sqlite3"):
+            if (data_dir / name).is_file():
+                database_names.append(name)
+        planned = [(name, label) for name in database_names]
+        if datasafe.lacks_column(data_dir / "chatbot.sqlite3", "runs", "source"):
+            # the first start with the coding agent adds a column: take its own copy first, even when this
+            # version's start-up backup already exists from an earlier start
+            planned.append(("chatbot.sqlite3", "pre-coding-agent"))
+        for name, tag in planned:
+            result = datasafe.backup_sqlite(data_dir / name, data_dir / "backups", tag)
             backups.append(result.as_dict())
             if result.error:
                 print(f"ERROR: backup of {name} failed: {result.error}\n"
@@ -5728,6 +6611,7 @@ def main() -> int:
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
+        state.stop_managed_jobs()
         state.stop_telemetry()
         state.manager.shutdown()
         state.close()

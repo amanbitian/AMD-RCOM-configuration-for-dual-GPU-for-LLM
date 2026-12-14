@@ -1,0 +1,2678 @@
+{
+  "code-01": {
+    "function": "merge_windows",
+    "arguments": [
+      "windows"
+    ],
+    "tests": [
+      {
+        "id": "empty",
+        "args": [
+          []
+        ],
+        "expected": []
+      },
+      {
+        "id": "nested-and-touching",
+        "args": [
+          [
+            [
+              8,
+              10
+            ],
+            [
+              1,
+              5
+            ],
+            [
+              2,
+              3
+            ],
+            [
+              5,
+              7
+            ],
+            [
+              7,
+              8
+            ]
+          ]
+        ],
+        "expected": [
+          [
+            1,
+            10
+          ]
+        ]
+      },
+      {
+        "id": "invalid-and-negative",
+        "args": [
+          [
+            [
+              0,
+              0
+            ],
+            [
+              2,
+              -1
+            ],
+            [
+              -5,
+              -2
+            ],
+            [
+              -2,
+              0
+            ],
+            [
+              4,
+              6
+            ]
+          ]
+        ],
+        "expected": [
+          [
+            -5,
+            0
+          ],
+          [
+            4,
+            6
+          ]
+        ]
+      },
+      {
+        "id": "gaps-and-duplicates",
+        "args": [
+          [
+            [
+              9,
+              11
+            ],
+            [
+              1,
+              2
+            ],
+            [
+              9,
+              11
+            ],
+            [
+              3,
+              4
+            ]
+          ]
+        ],
+        "expected": [
+          [
+            1,
+            2
+          ],
+          [
+            3,
+            4
+          ],
+          [
+            9,
+            11
+          ]
+        ]
+      },
+      {
+        "id": "large-ends",
+        "args": [
+          [
+            [
+              2147483647,
+              2147483648
+            ],
+            [
+              -2147483649,
+              -2147483648
+            ],
+            [
+              -2147483648,
+              0
+            ]
+          ]
+        ],
+        "expected": [
+          [
+            -2147483649,
+            0
+          ],
+          [
+            2147483647,
+            2147483648
+          ]
+        ]
+      }
+    ]
+  },
+  "code-02": {
+    "function": "latest_active",
+    "arguments": [
+      "events"
+    ],
+    "tests": [
+      {
+        "id": "empty",
+        "args": [
+          []
+        ],
+        "expected": []
+      },
+      {
+        "id": "stale-cancel",
+        "args": [
+          [
+            {
+              "id": "b",
+              "seq": 4,
+              "state": "active",
+              "label": "blue"
+            },
+            {
+              "id": "b",
+              "seq": 3,
+              "state": "cancelled",
+              "label": "stale"
+            },
+            {
+              "id": "a",
+              "seq": 1,
+              "state": "active",
+              "label": "amber"
+            }
+          ]
+        ],
+        "expected": [
+          {
+            "id": "a",
+            "label": "amber"
+          },
+          {
+            "id": "b",
+            "label": "blue"
+          }
+        ]
+      },
+      {
+        "id": "tie-cancels",
+        "args": [
+          [
+            {
+              "id": "x",
+              "seq": 2,
+              "state": "active",
+              "label": "first"
+            },
+            {
+              "id": "x",
+              "seq": 2,
+              "state": "cancelled",
+              "label": "later"
+            }
+          ]
+        ],
+        "expected": []
+      },
+      {
+        "id": "tie-reactivates",
+        "args": [
+          [
+            {
+              "id": "x",
+              "seq": -3,
+              "state": "cancelled",
+              "label": "first"
+            },
+            {
+              "id": "x",
+              "seq": -3,
+              "state": "active",
+              "label": "later"
+            }
+          ]
+        ],
+        "expected": [
+          {
+            "id": "x",
+            "label": "later"
+          }
+        ]
+      },
+      {
+        "id": "sort",
+        "args": [
+          [
+            {
+              "id": "z10",
+              "seq": 1,
+              "state": "active",
+              "label": "ten"
+            },
+            {
+              "id": "z2",
+              "seq": 1,
+              "state": "active",
+              "label": "two"
+            },
+            {
+              "id": "z10",
+              "seq": 2,
+              "state": "active",
+              "label": "new"
+            }
+          ]
+        ],
+        "expected": [
+          {
+            "id": "z10",
+            "label": "new"
+          },
+          {
+            "id": "z2",
+            "label": "two"
+          }
+        ]
+      }
+    ]
+  },
+  "code-03": {
+    "function": "build_order",
+    "arguments": [
+      "nodes",
+      "dependencies"
+    ],
+    "tests": [
+      {
+        "id": "one-ready-at-a-time",
+        "args": [
+          [
+            "z",
+            "a",
+            "b",
+            "m"
+          ],
+          [
+            [
+              "a",
+              "b"
+            ],
+            [
+              "b",
+              "m"
+            ]
+          ]
+        ],
+        "expected": [
+          "a",
+          "b",
+          "m",
+          "z"
+        ]
+      },
+      {
+        "id": "dynamic-tie",
+        "args": [
+          [
+            "c",
+            "a",
+            "b",
+            "m"
+          ],
+          [
+            [
+              "b",
+              "a"
+            ],
+            [
+              "a",
+              "c"
+            ]
+          ]
+        ],
+        "expected": [
+          "b",
+          "a",
+          "c",
+          "m"
+        ]
+      },
+      {
+        "id": "duplicates",
+        "args": [
+          [
+            "c",
+            "a",
+            "b"
+          ],
+          [
+            [
+              "a",
+              "b"
+            ],
+            [
+              "a",
+              "b"
+            ],
+            [
+              "b",
+              "c"
+            ]
+          ]
+        ],
+        "expected": [
+          "a",
+          "b",
+          "c"
+        ]
+      },
+      {
+        "id": "cycle-after-isolate",
+        "args": [
+          [
+            "a",
+            "b",
+            "c",
+            "z"
+          ],
+          [
+            [
+              "b",
+              "c"
+            ],
+            [
+              "c",
+              "b"
+            ]
+          ]
+        ],
+        "expected": []
+      },
+      {
+        "id": "self-loop",
+        "args": [
+          [
+            "x"
+          ],
+          [
+            [
+              "x",
+              "x"
+            ]
+          ]
+        ],
+        "expected": []
+      }
+    ]
+  },
+  "code-04": {
+    "function": "allocate",
+    "arguments": [
+      "stock",
+      "requests"
+    ],
+    "tests": [
+      {
+        "id": "atomic",
+        "args": [
+          {
+            "a": 5,
+            "b": 2
+          },
+          [
+            {
+              "id": "bad",
+              "items": {
+                "a": 2,
+                "b": 3
+              }
+            },
+            {
+              "id": "good",
+              "items": {
+                "a": 5,
+                "b": 2
+              }
+            }
+          ]
+        ],
+        "expected": {
+          "accepted": [
+            "good"
+          ],
+          "rejected": [
+            "bad"
+          ],
+          "remaining": {
+            "a": 0,
+            "b": 0
+          }
+        }
+      },
+      {
+        "id": "duplicate-after-failure",
+        "args": [
+          {
+            "a": 1
+          },
+          [
+            {
+              "id": "d",
+              "items": {
+                "a": 2
+              }
+            },
+            {
+              "id": "d",
+              "items": {
+                "a": 1
+              }
+            },
+            {
+              "id": "e",
+              "items": {
+                "a": 1
+              }
+            }
+          ]
+        ],
+        "expected": {
+          "accepted": [
+            "e"
+          ],
+          "rejected": [
+            "d",
+            "d"
+          ],
+          "remaining": {
+            "a": 0
+          }
+        }
+      },
+      {
+        "id": "unknown-and-no-op",
+        "args": [
+          {
+            "a": 8
+          },
+          [
+            {
+              "id": "u",
+              "items": {
+                "b": 1,
+                "a": 2
+              }
+            },
+            {
+              "id": "n",
+              "items": {}
+            }
+          ]
+        ],
+        "expected": {
+          "accepted": [
+            "n"
+          ],
+          "rejected": [
+            "u"
+          ],
+          "remaining": {
+            "a": 8
+          }
+        }
+      },
+      {
+        "id": "duplicate-after-success",
+        "args": [
+          {
+            "x": 2
+          },
+          [
+            {
+              "id": "a",
+              "items": {
+                "x": 1
+              }
+            },
+            {
+              "id": "a",
+              "items": {
+                "x": 1
+              }
+            },
+            {
+              "id": "b",
+              "items": {
+                "x": 1
+              }
+            }
+          ]
+        ],
+        "expected": {
+          "accepted": [
+            "a",
+            "b"
+          ],
+          "rejected": [
+            "a"
+          ],
+          "remaining": {
+            "x": 0
+          }
+        }
+      },
+      {
+        "id": "no-requests",
+        "args": [
+          {
+            "y": 1
+          },
+          []
+        ],
+        "expected": {
+          "accepted": [],
+          "rejected": [],
+          "remaining": {
+            "y": 1
+          }
+        }
+      }
+    ]
+  },
+  "code-05": {
+    "function": "pack_records",
+    "arguments": [
+      "records",
+      "limit"
+    ],
+    "tests": [
+      {
+        "id": "skip-keeps-group",
+        "args": [
+          [
+            {
+              "id": "a",
+              "cost": 2
+            },
+            {
+              "id": "big",
+              "cost": 8
+            },
+            {
+              "id": "b",
+              "cost": 3
+            }
+          ],
+          5
+        ],
+        "expected": {
+          "groups": [
+            [
+              "a",
+              "b"
+            ]
+          ],
+          "skipped": [
+            "big"
+          ]
+        }
+      },
+      {
+        "id": "exact-then-zero",
+        "args": [
+          [
+            {
+              "id": "a",
+              "cost": 3
+            },
+            {
+              "id": "z",
+              "cost": 0
+            },
+            {
+              "id": "b",
+              "cost": 1
+            }
+          ],
+          3
+        ],
+        "expected": {
+          "groups": [
+            [
+              "a",
+              "z"
+            ],
+            [
+              "b"
+            ]
+          ],
+          "skipped": []
+        }
+      },
+      {
+        "id": "all-skipped",
+        "args": [
+          [
+            {
+              "id": "a",
+              "cost": 4
+            },
+            {
+              "id": "b",
+              "cost": 2
+            }
+          ],
+          1
+        ],
+        "expected": {
+          "groups": [],
+          "skipped": [
+            "a",
+            "b"
+          ]
+        }
+      },
+      {
+        "id": "zero-budget",
+        "args": [
+          [
+            {
+              "id": "a",
+              "cost": 0
+            },
+            {
+              "id": "b",
+              "cost": 1
+            },
+            {
+              "id": "c",
+              "cost": 0
+            }
+          ],
+          0
+        ],
+        "expected": {
+          "groups": [
+            [
+              "a",
+              "c"
+            ]
+          ],
+          "skipped": [
+            "b"
+          ]
+        }
+      },
+      {
+        "id": "greedy",
+        "args": [
+          [
+            {
+              "id": "a",
+              "cost": 3
+            },
+            {
+              "id": "b",
+              "cost": 3
+            },
+            {
+              "id": "c",
+              "cost": 1
+            },
+            {
+              "id": "d",
+              "cost": 2
+            }
+          ],
+          4
+        ],
+        "expected": {
+          "groups": [
+            [
+              "a"
+            ],
+            [
+              "b",
+              "c"
+            ],
+            [
+              "d"
+            ]
+          ],
+          "skipped": []
+        }
+      }
+    ]
+  },
+  "code-06": {
+    "function": "audit_readings",
+    "arguments": [
+      "windows",
+      "readings"
+    ],
+    "tests": [
+      {
+        "id": "end-excluded",
+        "args": [
+          [
+            [
+              1,
+              3,
+              9
+            ]
+          ],
+          [
+            [
+              0,
+              10
+            ],
+            [
+              1,
+              9
+            ],
+            [
+              2,
+              10
+            ],
+            [
+              3,
+              0
+            ]
+          ]
+        ],
+        "expected": {
+          "uncovered": [
+            0,
+            3
+          ],
+          "violations": [
+            2
+          ]
+        }
+      },
+      {
+        "id": "overlap-minimum",
+        "args": [
+          [
+            [
+              0,
+              10,
+              8
+            ],
+            [
+              5,
+              7,
+              3
+            ]
+          ],
+          [
+            [
+              4,
+              7
+            ],
+            [
+              5,
+              4
+            ],
+            [
+              6,
+              3
+            ],
+            [
+              7,
+              4
+            ],
+            [
+              9,
+              9
+            ]
+          ]
+        ],
+        "expected": {
+          "uncovered": [],
+          "violations": [
+            1,
+            4
+          ]
+        }
+      },
+      {
+        "id": "order-and-repeat",
+        "args": [
+          [
+            [
+              5,
+              8,
+              2
+            ]
+          ],
+          [
+            [
+              7,
+              3
+            ],
+            [
+              4,
+              9
+            ],
+            [
+              7,
+              1
+            ],
+            [
+              1,
+              0
+            ],
+            [
+              5,
+              3
+            ]
+          ]
+        ],
+        "expected": {
+          "uncovered": [
+            1,
+            3
+          ],
+          "violations": [
+            0,
+            4
+          ]
+        }
+      },
+      {
+        "id": "negative-and-equal",
+        "args": [
+          [
+            [
+              -8,
+              0,
+              -3
+            ],
+            [
+              -4,
+              2,
+              -5
+            ]
+          ],
+          [
+            [
+              -8,
+              -3
+            ],
+            [
+              -4,
+              -4
+            ],
+            [
+              0,
+              -5
+            ],
+            [
+              2,
+              20
+            ]
+          ]
+        ],
+        "expected": {
+          "uncovered": [
+            3
+          ],
+          "violations": [
+            1
+          ]
+        }
+      },
+      {
+        "id": "no-windows",
+        "args": [
+          [],
+          [
+            [
+              1,
+              5
+            ],
+            [
+              1,
+              9
+            ]
+          ]
+        ],
+        "expected": {
+          "uncovered": [
+            0,
+            1
+          ],
+          "violations": []
+        }
+      }
+    ]
+  },
+  "three-01": {
+    "name": "Column pavilion",
+    "parts": [
+      {
+        "shape": "box",
+        "position": [
+          0,
+          0.25,
+          0
+        ],
+        "size": [
+          6,
+          0.5,
+          6
+        ],
+        "color": "#5e5146"
+      },
+      {
+        "shape": "cylinder",
+        "position": [
+          -2,
+          1.75,
+          -2
+        ],
+        "size": [
+          0.6,
+          2.5,
+          0.6
+        ],
+        "color": "#c8b79d"
+      },
+      {
+        "shape": "cylinder",
+        "position": [
+          -2,
+          1.75,
+          2
+        ],
+        "size": [
+          0.6,
+          2.5,
+          0.6
+        ],
+        "color": "#c8b79d"
+      },
+      {
+        "shape": "cylinder",
+        "position": [
+          2,
+          1.75,
+          -2
+        ],
+        "size": [
+          0.6,
+          2.5,
+          0.6
+        ],
+        "color": "#c8b79d"
+      },
+      {
+        "shape": "cylinder",
+        "position": [
+          2,
+          1.75,
+          2
+        ],
+        "size": [
+          0.6,
+          2.5,
+          0.6
+        ],
+        "color": "#c8b79d"
+      },
+      {
+        "shape": "box",
+        "position": [
+          0,
+          3.25,
+          0
+        ],
+        "size": [
+          6.5,
+          0.5,
+          6.5
+        ],
+        "color": "#806750"
+      }
+    ]
+  },
+  "three-02": {
+    "name": "Stepped display podium",
+    "parts": [
+      {
+        "shape": "box",
+        "position": [
+          -3,
+          0.25,
+          0
+        ],
+        "size": [
+          2,
+          0.5,
+          3
+        ],
+        "color": "#496873"
+      },
+      {
+        "shape": "box",
+        "position": [
+          -1,
+          0.5,
+          0
+        ],
+        "size": [
+          2,
+          1,
+          3
+        ],
+        "color": "#a1b6bf"
+      },
+      {
+        "shape": "box",
+        "position": [
+          1,
+          0.75,
+          0
+        ],
+        "size": [
+          2,
+          1.5,
+          3
+        ],
+        "color": "#496873"
+      },
+      {
+        "shape": "box",
+        "position": [
+          3,
+          1,
+          0
+        ],
+        "size": [
+          2,
+          2,
+          3
+        ],
+        "color": "#a1b6bf"
+      },
+      {
+        "shape": "sphere",
+        "position": [
+          3,
+          2.25,
+          0
+        ],
+        "size": [
+          0.5,
+          0.5,
+          0.5
+        ],
+        "color": "#f3a712"
+      }
+    ]
+  },
+  "three-03": {
+    "name": "Three gate markers",
+    "parts": [
+      {
+        "shape": "box",
+        "position": [
+          -1.8,
+          1.5,
+          -4
+        ],
+        "size": [
+          0.4,
+          3,
+          0.4
+        ],
+        "color": "#e86a33"
+      },
+      {
+        "shape": "box",
+        "position": [
+          1.8,
+          1.5,
+          -4
+        ],
+        "size": [
+          0.4,
+          3,
+          0.4
+        ],
+        "color": "#e86a33"
+      },
+      {
+        "shape": "box",
+        "position": [
+          0,
+          3.2,
+          -4
+        ],
+        "size": [
+          4,
+          0.4,
+          0.4
+        ],
+        "color": "#e86a33"
+      },
+      {
+        "shape": "box",
+        "position": [
+          -1.8,
+          1.5,
+          0
+        ],
+        "size": [
+          0.4,
+          3,
+          0.4
+        ],
+        "color": "#e86a33"
+      },
+      {
+        "shape": "box",
+        "position": [
+          1.8,
+          1.5,
+          0
+        ],
+        "size": [
+          0.4,
+          3,
+          0.4
+        ],
+        "color": "#e86a33"
+      },
+      {
+        "shape": "box",
+        "position": [
+          0,
+          3.2,
+          0
+        ],
+        "size": [
+          4,
+          0.4,
+          0.4
+        ],
+        "color": "#f6c544"
+      },
+      {
+        "shape": "box",
+        "position": [
+          -1.8,
+          1.5,
+          4
+        ],
+        "size": [
+          0.4,
+          3,
+          0.4
+        ],
+        "color": "#e86a33"
+      },
+      {
+        "shape": "box",
+        "position": [
+          1.8,
+          1.5,
+          4
+        ],
+        "size": [
+          0.4,
+          3,
+          0.4
+        ],
+        "color": "#e86a33"
+      },
+      {
+        "shape": "box",
+        "position": [
+          0,
+          3.2,
+          4
+        ],
+        "size": [
+          4,
+          0.4,
+          0.4
+        ],
+        "color": "#3e9f73"
+      }
+    ]
+  },
+  "three-04": {
+    "name": "Vertical lamp",
+    "parts": [
+      {
+        "shape": "cylinder",
+        "position": [
+          0,
+          0.125,
+          0
+        ],
+        "size": [
+          2,
+          0.25,
+          2
+        ],
+        "color": "#273448"
+      },
+      {
+        "shape": "cylinder",
+        "position": [
+          0,
+          1.125,
+          0
+        ],
+        "size": [
+          0.2,
+          1.75,
+          0.2
+        ],
+        "color": "#5b6474"
+      },
+      {
+        "shape": "sphere",
+        "position": [
+          0,
+          2.25,
+          0
+        ],
+        "size": [
+          0.5,
+          0.5,
+          0.5
+        ],
+        "color": "#efb74a"
+      },
+      {
+        "shape": "cone",
+        "position": [
+          0,
+          2.65,
+          0
+        ],
+        "size": [
+          1.8,
+          1,
+          1.8
+        ],
+        "color": "#fcf0cd"
+      },
+      {
+        "shape": "sphere",
+        "position": [
+          0,
+          3.25,
+          0
+        ],
+        "size": [
+          0.2,
+          0.2,
+          0.2
+        ],
+        "color": "#273448"
+      }
+    ]
+  },
+  "three-05": {
+    "name": "Checkerboard gallery",
+    "parts": [
+      {
+        "shape": "box",
+        "position": [
+          -1.5,
+          0.1,
+          -1.5
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#204b57"
+      },
+      {
+        "shape": "box",
+        "position": [
+          0,
+          0.1,
+          -1.5
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#e9d7b8"
+      },
+      {
+        "shape": "box",
+        "position": [
+          1.5,
+          0.1,
+          -1.5
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#204b57"
+      },
+      {
+        "shape": "box",
+        "position": [
+          -1.5,
+          0.1,
+          0
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#e9d7b8"
+      },
+      {
+        "shape": "box",
+        "position": [
+          0,
+          0.1,
+          0
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#204b57"
+      },
+      {
+        "shape": "box",
+        "position": [
+          1.5,
+          0.1,
+          0
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#e9d7b8"
+      },
+      {
+        "shape": "box",
+        "position": [
+          -1.5,
+          0.1,
+          1.5
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#204b57"
+      },
+      {
+        "shape": "box",
+        "position": [
+          0,
+          0.1,
+          1.5
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#e9d7b8"
+      },
+      {
+        "shape": "box",
+        "position": [
+          1.5,
+          0.1,
+          1.5
+        ],
+        "size": [
+          1.5,
+          0.2,
+          1.5
+        ],
+        "color": "#204b57"
+      },
+      {
+        "shape": "sphere",
+        "position": [
+          0,
+          0.7,
+          0
+        ],
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "color": "#ff7149"
+      }
+    ]
+  },
+  "three-06": {
+    "name": "Offset courtyard towers",
+    "parts": [
+      {
+        "shape": "box",
+        "position": [
+          -3,
+          0.25,
+          -2
+        ],
+        "size": [
+          2.5,
+          0.5,
+          2.5
+        ],
+        "color": "#705f51"
+      },
+      {
+        "shape": "cylinder",
+        "position": [
+          -3,
+          1.5,
+          -2
+        ],
+        "size": [
+          1.5,
+          2,
+          1.5
+        ],
+        "color": "#d0bca2"
+      },
+      {
+        "shape": "cone",
+        "position": [
+          -3,
+          3,
+          -2
+        ],
+        "size": [
+          2,
+          1,
+          2
+        ],
+        "color": "#a33c38"
+      },
+      {
+        "shape": "sphere",
+        "position": [
+          -3,
+          3.65,
+          -2
+        ],
+        "size": [
+          0.3,
+          0.3,
+          0.3
+        ],
+        "color": "#eed9af"
+      },
+      {
+        "shape": "box",
+        "position": [
+          3,
+          0.25,
+          2
+        ],
+        "size": [
+          2.5,
+          0.5,
+          2.5
+        ],
+        "color": "#705f51"
+      },
+      {
+        "shape": "cylinder",
+        "position": [
+          3,
+          2,
+          2
+        ],
+        "size": [
+          1.5,
+          3,
+          1.5
+        ],
+        "color": "#d0bca2"
+      },
+      {
+        "shape": "cone",
+        "position": [
+          3,
+          4,
+          2
+        ],
+        "size": [
+          2,
+          1,
+          2
+        ],
+        "color": "#a33c38"
+      },
+      {
+        "shape": "sphere",
+        "position": [
+          3,
+          4.65,
+          2
+        ],
+        "size": [
+          0.3,
+          0.3,
+          0.3
+        ],
+        "color": "#eed9af"
+      }
+    ]
+  },
+  "rel-01": {
+    "candidates": [
+      {
+        "id": "B01",
+        "score": 100,
+        "decision": "advance",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "B02",
+        "score": 70,
+        "decision": "review",
+        "evidence": {
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "B03",
+        "score": 65,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C3": "E3",
+          "C4": "E4"
+        }
+      },
+      {
+        "id": "B04",
+        "score": 0,
+        "decision": "decline",
+        "evidence": {}
+      }
+    ]
+  },
+  "rel-02": {
+    "candidates": [
+      {
+        "id": "P01",
+        "score": 90,
+        "decision": "advance",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4"
+        }
+      },
+      {
+        "id": "P02",
+        "score": 75,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "P04",
+        "score": 55,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2"
+        }
+      },
+      {
+        "id": "P03",
+        "score": 50,
+        "decision": "review",
+        "evidence": {
+          "C2": "E1",
+          "C4": "E3",
+          "C5": "E4"
+        }
+      }
+    ]
+  },
+  "rel-03": {
+    "candidates": [
+      {
+        "id": "G01",
+        "score": 100,
+        "decision": "advance",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "G02",
+        "score": 70,
+        "decision": "review",
+        "evidence": {
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "G03",
+        "score": 65,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C3": "E2",
+          "C4": "E3"
+        }
+      },
+      {
+        "id": "G04",
+        "score": 65,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C5": "E3"
+        }
+      }
+    ]
+  },
+  "rel-04": {
+    "candidates": [
+      {
+        "id": "D01",
+        "score": 100,
+        "decision": "advance",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "D02",
+        "score": 70,
+        "decision": "review",
+        "evidence": {
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "D03",
+        "score": 65,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C3": "E3",
+          "C4": "E4"
+        }
+      },
+      {
+        "id": "D04",
+        "score": 65,
+        "decision": "review",
+        "evidence": {
+          "C1": "E3",
+          "C2": "E2",
+          "C5": "E1"
+        }
+      }
+    ]
+  },
+  "rel-05": {
+    "candidates": [
+      {
+        "id": "Q01",
+        "score": 100,
+        "decision": "advance",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "Q02",
+        "score": 70,
+        "decision": "review",
+        "evidence": {
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "Q04",
+        "score": 70,
+        "decision": "advance",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C4": "E3"
+        }
+      },
+      {
+        "id": "Q03",
+        "score": 60,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C3": "E2",
+          "C5": "E3"
+        }
+      }
+    ]
+  },
+  "rel-06": {
+    "candidates": [
+      {
+        "id": "M01",
+        "score": 100,
+        "decision": "advance",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "M02",
+        "score": 70,
+        "decision": "review",
+        "evidence": {
+          "C2": "E2",
+          "C3": "E3",
+          "C4": "E4",
+          "C5": "E5"
+        }
+      },
+      {
+        "id": "M03",
+        "score": 65,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C3": "E2",
+          "C4": "E3"
+        }
+      },
+      {
+        "id": "M04",
+        "score": 65,
+        "decision": "review",
+        "evidence": {
+          "C1": "E1",
+          "C2": "E2",
+          "C5": "E3"
+        }
+      }
+    ]
+  },
+  "agent-01": {
+    "outputs": {
+      "out/stock.json": {
+        "BOLT": 11,
+        "CAP": 9,
+        "WASHER": 2
+      },
+      "out/audit.json": {
+        "applied": [
+          "A01",
+          "A02",
+          "A05",
+          "A07"
+        ],
+        "ignored": [
+          "A03"
+        ],
+        "rejected": [
+          {
+            "id": "A01",
+            "reason": "duplicate"
+          },
+          {
+            "id": "A04",
+            "reason": "underflow"
+          },
+          {
+            "id": "A06",
+            "reason": "unknown_sku"
+          }
+        ]
+      }
+    }
+  },
+  "agent-02": {
+    "outputs": {
+      "out/release.json": [
+        {
+          "candidate": "interface",
+          "ready": false,
+          "reasons": [
+            "open_blocker"
+          ]
+        },
+        {
+          "candidate": "pipeline",
+          "ready": false,
+          "reasons": [
+            "checks_failed"
+          ]
+        },
+        {
+          "candidate": "viewer",
+          "ready": true,
+          "reasons": []
+        },
+        {
+          "candidate": "docs",
+          "ready": false,
+          "reasons": [
+            "missing_approval",
+            "open_blocker"
+          ]
+        }
+      ]
+    }
+  },
+  "agent-03": {
+    "outputs": {
+      "out/orders.json": [
+        {
+          "order": "O3",
+          "delivered": 2,
+          "state": "over"
+        },
+        {
+          "order": "O1",
+          "delivered": 2,
+          "state": "complete"
+        },
+        {
+          "order": "O2",
+          "delivered": 1,
+          "state": "partial"
+        },
+        {
+          "order": "O4",
+          "delivered": 0,
+          "state": "unshipped"
+        }
+      ],
+      "out/unknown-cartons.json": [
+        "G"
+      ]
+    }
+  },
+  "agent-04": {
+    "outputs": {
+      "out/bridge.txt": "Cross the bridge for a courtyard view.\n\nLook for the carved rail.\n",
+      "out/colonnade.txt": "Eight columns line the north walk.\n",
+      "out/index.json": [
+        {
+          "slug": "bridge",
+          "revision": 3,
+          "locale": "en",
+          "path": "out/bridge.txt"
+        },
+        {
+          "slug": "colonnade",
+          "revision": 2,
+          "locale": "en",
+          "path": "out/colonnade.txt"
+        }
+      ]
+    }
+  },
+  "agent-05": {
+    "outputs": {
+      "out/queue.json": [
+        {
+          "id": "T5",
+          "team": "operations",
+          "priority": 0
+        },
+        {
+          "id": "T8",
+          "team": "operations",
+          "priority": 0
+        },
+        {
+          "id": "T3",
+          "team": "operations",
+          "priority": 1
+        },
+        {
+          "id": "T2",
+          "team": "billing",
+          "priority": 2
+        },
+        {
+          "id": "T1",
+          "team": "support",
+          "priority": 3
+        },
+        {
+          "id": "T4",
+          "team": "intake",
+          "priority": 3
+        }
+      ]
+    }
+  },
+  "agent-06": {
+    "outputs": {
+      "out/retries.json": {
+        "schedule": [
+          {
+            "id": "R1",
+            "next_attempt": 2
+          },
+          {
+            "id": "R2",
+            "next_attempt": 3
+          }
+        ],
+        "skipped": [
+          {
+            "id": "R0",
+            "reason": "state"
+          },
+          {
+            "id": "R3",
+            "reason": "error"
+          },
+          {
+            "id": "R4",
+            "reason": "attempts"
+          },
+          {
+            "id": "R5",
+            "reason": "cooldown"
+          },
+          {
+            "id": "R6",
+            "reason": "batch_limit"
+          }
+        ]
+      }
+    }
+  },
+  "repo-01": {
+    "protected": [
+      "tests/__init__.py",
+      "tests/test_invoice.py"
+    ],
+    "probes": [
+      {
+        "id": "negative-half",
+        "module": "invoice.money",
+        "function": "to_cents",
+        "args": [
+          "-0.125"
+        ],
+        "expected": -13
+      },
+      {
+        "id": "float-artifact",
+        "module": "invoice.money",
+        "function": "to_cents",
+        "args": [
+          "1.005"
+        ],
+        "expected": 101
+      },
+      {
+        "id": "plain-cents",
+        "module": "invoice.money",
+        "function": "to_cents",
+        "args": [
+          "19.99"
+        ],
+        "expected": 1999
+      },
+      {
+        "id": "small-discount",
+        "module": "invoice.totals",
+        "function": "invoice_total",
+        "args": [
+          [
+            [
+              1,
+              "0.10"
+            ]
+          ],
+          5
+        ],
+        "expected": "0.09"
+      },
+      {
+        "id": "half-discount",
+        "module": "invoice.totals",
+        "function": "invoice_total",
+        "args": [
+          [
+            [
+              2,
+              "0.25"
+            ],
+            [
+              1,
+              "0.01"
+            ]
+          ],
+          50
+        ],
+        "expected": "0.25"
+      },
+      {
+        "id": "empty",
+        "module": "invoice.totals",
+        "function": "invoice_total",
+        "args": [
+          [],
+          50
+        ],
+        "expected": "0.00"
+      }
+    ],
+    "reference_files": {
+      "invoice/money.py": "\"\"\"Money helpers. Amounts are integer cents internally.\"\"\"\nfrom decimal import Decimal, ROUND_HALF_UP\n\n\ndef to_cents(amount: str) -> int:\n    \"\"\"Parse a decimal string such as '12.345' into cents, rounding halves away from zero.\"\"\"\n    return int((Decimal(amount) * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))\n\n\ndef format_cents(cents: int) -> str:\n    sign = \"-\" if cents < 0 else \"\"\n    cents = abs(cents)\n    return f\"{sign}{cents // 100}.{cents % 100:02d}\"\n",
+      "invoice/totals.py": "from decimal import Decimal, ROUND_HALF_UP\n\nfrom .money import format_cents, to_cents\n\n\ndef line_total(quantity: int, unit_price: str) -> int:\n    return quantity * to_cents(unit_price)\n\n\ndef invoice_total(lines, discount_percent=0):\n    \"\"\"lines: list of [quantity, unit_price]. The discount applies to the subtotal and is rounded half away\n    from zero to the cent. Returns the total formatted as a string.\"\"\"\n    subtotal = sum(line_total(q, p) for q, p in lines)\n    discount = int((Decimal(subtotal) * discount_percent / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))\n    return format_cents(subtotal - discount)\n"
+    }
+  },
+  "repo-02": {
+    "protected": [
+      "tests/__init__.py",
+      "tests/test_report.py"
+    ],
+    "probes": [
+      {
+        "id": "all-items",
+        "module": "inventory.report",
+        "function": "summarize",
+        "args": [
+          [
+            {
+              "sku": "A",
+              "name": "a",
+              "quantity": "3",
+              "tags": "Red, outdoor"
+            },
+            {
+              "sku": "B",
+              "name": "b",
+              "quantity": "0",
+              "tags": "red"
+            },
+            {
+              "sku": "C",
+              "name": "c",
+              "quantity": "9"
+            }
+          ]
+        ],
+        "expected": {
+          "total_skus": 3,
+          "in_stock": 2,
+          "low_stock": [
+            "A"
+          ],
+          "tags": {
+            "red": 2,
+            "outdoor": 1
+          }
+        }
+      },
+      {
+        "id": "tag-filter-case",
+        "module": "inventory.report",
+        "function": "summarize",
+        "args": [
+          [
+            {
+              "sku": "A",
+              "name": "a",
+              "quantity": "3",
+              "tags": "Red, outdoor"
+            },
+            {
+              "sku": "B",
+              "name": "b",
+              "quantity": "0",
+              "tags": "red"
+            },
+            {
+              "sku": "C",
+              "name": "c",
+              "quantity": "9"
+            }
+          ],
+          5,
+          "RED"
+        ],
+        "expected": {
+          "total_skus": 2,
+          "in_stock": 1,
+          "low_stock": [
+            "A"
+          ],
+          "tags": {
+            "red": 2,
+            "outdoor": 1
+          }
+        }
+      },
+      {
+        "id": "normalise",
+        "module": "inventory.report",
+        "function": "summarize",
+        "args": [
+          [
+            {
+              "sku": "D",
+              "name": "d",
+              "quantity": "1",
+              "tags": ",, red ,Red,"
+            }
+          ]
+        ],
+        "expected": {
+          "total_skus": 1,
+          "in_stock": 1,
+          "low_stock": [
+            "D"
+          ],
+          "tags": {
+            "red": 1
+          }
+        }
+      },
+      {
+        "id": "unknown-tag",
+        "module": "inventory.report",
+        "function": "summarize",
+        "args": [
+          [
+            {
+              "sku": "A",
+              "name": "a",
+              "quantity": "3",
+              "tags": "Red, outdoor"
+            },
+            {
+              "sku": "B",
+              "name": "b",
+              "quantity": "0",
+              "tags": "red"
+            },
+            {
+              "sku": "C",
+              "name": "c",
+              "quantity": "9"
+            }
+          ],
+          5,
+          "missing"
+        ],
+        "expected": {
+          "total_skus": 0,
+          "in_stock": 0,
+          "low_stock": [],
+          "tags": {}
+        }
+      },
+      {
+        "id": "threshold-position",
+        "module": "inventory.report",
+        "function": "summarize",
+        "args": [
+          [
+            {
+              "sku": "A",
+              "name": "a",
+              "quantity": "3",
+              "tags": "Red, outdoor"
+            },
+            {
+              "sku": "B",
+              "name": "b",
+              "quantity": "0",
+              "tags": "red"
+            },
+            {
+              "sku": "C",
+              "name": "c",
+              "quantity": "9"
+            }
+          ],
+          9
+        ],
+        "expected": {
+          "total_skus": 3,
+          "in_stock": 2,
+          "low_stock": [
+            "A",
+            "C"
+          ],
+          "tags": {
+            "red": 2,
+            "outdoor": 1
+          }
+        }
+      }
+    ],
+    "reference_files": {
+      "inventory/models.py": "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Item:\n    sku: str\n    name: str\n    quantity: int\n    tags: tuple = ()\n\n\ndef parse_tags(text: str) -> tuple:\n    return tuple(sorted({part.strip().lower() for part in text.split(\",\") if part.strip()}))\n\n\ndef parse_item(row: dict) -> Item:\n    return Item(sku=row[\"sku\"], name=row[\"name\"], quantity=int(row[\"quantity\"]),\n                tags=parse_tags(row.get(\"tags\", \"\")))\n",
+      "inventory/filters.py": "def in_stock(items):\n    return [item for item in items if item.quantity > 0]\n\n\ndef low_stock(items, threshold=5):\n    return [item for item in items if 0 < item.quantity <= threshold]\n\n\ndef with_tag(items, tag):\n    wanted = tag.strip().lower()\n    return [item for item in items if wanted in item.tags]\n",
+      "inventory/report.py": "from collections import Counter\n\nfrom .filters import in_stock, low_stock, with_tag\nfrom .models import parse_item\n\n\ndef summarize(rows, threshold=5, tag=None):\n    items = [parse_item(row) for row in rows]\n    if tag is not None:\n        items = with_tag(items, tag)\n    return {\n        \"total_skus\": len(items),\n        \"in_stock\": len(in_stock(items)),\n        \"low_stock\": sorted(item.sku for item in low_stock(items, threshold)),\n        \"tags\": dict(Counter(t for item in items for t in item.tags)),\n    }\n"
+    }
+  },
+  "repo-03": {
+    "protected": [
+      "tests/__init__.py",
+      "tests/test_rates.py"
+    ],
+    "contains": [
+      {
+        "id": "new-def",
+        "path": "shipping/rates.py",
+        "regex": "^def shipping_rate\\("
+      },
+      {
+        "id": "alias",
+        "path": "shipping/rates.py",
+        "regex": "^calc_rate = shipping_rate[ \\t]*$"
+      },
+      {
+        "id": "docs-renamed",
+        "path": "docs/API.md",
+        "regex": "\\bshipping_rate\\b"
+      }
+    ],
+    "absent": [
+      {
+        "id": "old-def",
+        "path": "shipping/rates.py",
+        "regex": "^def calc_rate\\b"
+      },
+      {
+        "id": "quote-caller",
+        "path": "shipping/quote.py",
+        "regex": "\\bcalc_rate\\b"
+      },
+      {
+        "id": "batch-caller",
+        "path": "shipping/batch.py",
+        "regex": "\\bcalc_rate\\b"
+      },
+      {
+        "id": "docs-heading",
+        "path": "docs/API.md",
+        "regex": "^#+ .*calc_rate"
+      }
+    ],
+    "probes": [
+      {
+        "id": "new-name",
+        "module": "shipping.rates",
+        "function": "shipping_rate",
+        "args": [
+          2.5,
+          "national"
+        ],
+        "expected": 940
+      },
+      {
+        "id": "alias",
+        "module": "shipping.rates",
+        "function": "calc_rate",
+        "args": [
+          2.5,
+          "national"
+        ],
+        "expected": 940
+      },
+      {
+        "id": "exported",
+        "module": "shipping",
+        "function": "shipping_rate",
+        "args": [
+          0,
+          "international"
+        ],
+        "expected": 1500
+      },
+      {
+        "id": "quote",
+        "module": "shipping.quote",
+        "function": "quote",
+        "args": [
+          [
+            0.5,
+            1.0,
+            1.01
+          ],
+          "local"
+        ],
+        "expected": {
+          "parcels": 3,
+          "total_cents": 1320
+        }
+      },
+      {
+        "id": "batch",
+        "module": "shipping.batch",
+        "function": "cheapest_zone",
+        "args": [
+          3,
+          [
+            "international",
+            "local",
+            "national"
+          ]
+        ],
+        "expected": "local"
+      }
+    ],
+    "reference_files": {
+      "shipping/__init__.py": "from .quote import quote\nfrom .rates import calc_rate, shipping_rate\n\n__all__ = [\"calc_rate\", \"quote\", \"shipping_rate\"]\n",
+      "shipping/rates.py": "import math\n\nZONE_BASE = {\"local\": 400, \"national\": 700, \"international\": 1500}\n\n\ndef shipping_rate(weight_kg: float, zone: str) -> int:\n    \"\"\"Price in cents: the zone base plus 120 cents per started kilogram above the first.\"\"\"\n    if zone not in ZONE_BASE:\n        raise ValueError(f\"unknown zone {zone}\")\n    extra = max(0, math.ceil(weight_kg) - 1)\n    return ZONE_BASE[zone] + 120 * extra\n\n\ncalc_rate = shipping_rate\n",
+      "shipping/quote.py": "from .rates import shipping_rate\n\n\ndef quote(parcels, zone):\n    \"\"\"parcels: list of weights in kg. Returns {\"parcels\": count, \"total_cents\": sum of rates}.\"\"\"\n    return {\"parcels\": len(parcels), \"total_cents\": sum(shipping_rate(w, zone) for w in parcels)}\n",
+      "shipping/batch.py": "from . import rates\n\n\ndef cheapest_zone(weight_kg, zones):\n    \"\"\"The zone with the lowest rate for this weight; ties go to the alphabetically first zone.\"\"\"\n    return min(zones, key=lambda zone: (rates.shipping_rate(weight_kg, zone), zone))\n",
+      "docs/API.md": "# shipping API\n\n## `shipping_rate(weight_kg, zone)`\n\nReturns the price in cents for one parcel. Zones: `local`, `national`, `international`.\n\n## `quote(parcels, zone)`\n\nSums `shipping_rate` over several parcels.\n\n`calc_rate` remains as a deprecated alias of `shipping_rate`.\n"
+    }
+  },
+  "repo-04": {
+    "protected": [
+      "tests/__init__.py",
+      "tests/test_parse.py",
+      "scripts/nightly.py",
+      "logs/nightly.log"
+    ],
+    "probes": [
+      {
+        "id": "blank-line",
+        "module": "scoreboard.parse",
+        "function": "load_scores",
+        "args": [
+          "name,score\nann,3\n\nbob,5\n"
+        ],
+        "expected": [
+          {
+            "name": "ann",
+            "score": 3
+          },
+          {
+            "name": "bob",
+            "score": 5
+          }
+        ]
+      },
+      {
+        "id": "comment-whitespace",
+        "module": "scoreboard.parse",
+        "function": "load_scores",
+        "args": [
+          "# export v2\n  cat , 7 \r\n"
+        ],
+        "expected": [
+          {
+            "name": "cat",
+            "score": 7
+          }
+        ]
+      },
+      {
+        "id": "crlf-header",
+        "module": "scoreboard.parse",
+        "function": "load_scores",
+        "args": [
+          "name,score\r\nann,1\r\n"
+        ],
+        "expected": [
+          {
+            "name": "ann",
+            "score": 1
+          }
+        ]
+      },
+      {
+        "id": "empty",
+        "module": "scoreboard.parse",
+        "function": "load_scores",
+        "args": [
+          ""
+        ],
+        "expected": []
+      },
+      {
+        "id": "negative",
+        "module": "scoreboard.parse",
+        "function": "load_scores",
+        "args": [
+          "ann,-2\n"
+        ],
+        "expected": [
+          {
+            "name": "ann",
+            "score": -2
+          }
+        ]
+      },
+      {
+        "id": "leaderboard",
+        "module": "scoreboard.rank",
+        "function": "leaderboard",
+        "args": [
+          "a,1\nb,4\na,6\n\nc,4\n",
+          2
+        ],
+        "expected": [
+          {
+            "name": "a",
+            "score": 6
+          },
+          {
+            "name": "b",
+            "score": 4
+          }
+        ]
+      }
+    ],
+    "reference_files": {
+      "scoreboard/parse.py": "def load_scores(text: str) -> list:\n    \"\"\"Parse 'name,score' lines into [{\"name\": str, \"score\": int}] in file order.\n\n    A first line 'name,score' is an optional header. Blank lines and lines starting with '#' are\n    skipped. Whitespace around lines and fields is ignored. Line endings may be LF or CRLF.\"\"\"\n    rows = []\n    first = True\n    for raw in text.splitlines():\n        line = raw.strip()\n        if not line or line.startswith(\"#\"):\n            continue\n        name, score = (part.strip() for part in line.split(\",\"))\n        if first and (name, score) == (\"name\", \"score\"):\n            first = False\n            continue\n        first = False\n        rows.append({\"name\": name, \"score\": int(score)})\n    return rows\n"
+    }
+  },
+  "repo-05": {
+    "protected": [
+      "tests/__init__.py",
+      "tests/test_settings.py",
+      "docs/SPEC.md",
+      "svc/jobs/retry.py",
+      "svc/http/client.py"
+    ],
+    "probes": [
+      {
+        "id": "defaults",
+        "module": "svc.settings.loader",
+        "function": "load_config",
+        "args": [
+          {}
+        ],
+        "expected": {
+          "timeout_s": 30,
+          "retries": 3,
+          "backoff_ms": 250,
+          "max_body_kb": 512
+        }
+      },
+      {
+        "id": "retries-override",
+        "module": "svc.settings.loader",
+        "function": "load_config",
+        "args": [
+          {
+            "SVC_RETRIES": "5"
+          }
+        ],
+        "expected": {
+          "timeout_s": 30,
+          "retries": 5,
+          "backoff_ms": 250,
+          "max_body_kb": 512
+        }
+      },
+      {
+        "id": "invalid-ignored",
+        "module": "svc.settings.loader",
+        "function": "load_config",
+        "args": [
+          {
+            "SVC_TIMEOUT_S": "-1",
+            "SVC_BACKOFF_MS": "abc",
+            "SVC_MAX_BODY_KB": "1.5"
+          }
+        ],
+        "expected": {
+          "timeout_s": 30,
+          "retries": 3,
+          "backoff_ms": 250,
+          "max_body_kb": 512
+        }
+      },
+      {
+        "id": "whitespace-and-zero",
+        "module": "svc.settings.loader",
+        "function": "load_config",
+        "args": [
+          {
+            "SVC_MAX_BODY_KB": " 1024 ",
+            "SVC_TIMEOUT_S": "0"
+          }
+        ],
+        "expected": {
+          "timeout_s": 0,
+          "retries": 3,
+          "backoff_ms": 250,
+          "max_body_kb": 1024
+        }
+      },
+      {
+        "id": "case-sensitive",
+        "module": "svc.settings.loader",
+        "function": "load_config",
+        "args": [
+          {
+            "svc_retries": "9",
+            "OTHER": "1"
+          }
+        ],
+        "expected": {
+          "timeout_s": 30,
+          "retries": 3,
+          "backoff_ms": 250,
+          "max_body_kb": 512
+        }
+      }
+    ],
+    "reference_files": {
+      "svc/settings/base.py": "DEFAULTS = {\"timeout_s\": 30, \"retries\": 3, \"backoff_ms\": 250, \"max_body_kb\": 512}\n",
+      "svc/settings/env.py": "ENV_KEYS = {\n    \"SVC_TIMEOUT_S\": \"timeout_s\",\n    \"SVC_RETRIES\": \"retries\",\n    \"SVC_BACKOFF_MS\": \"backoff_ms\",\n    \"SVC_MAX_BODY_KB\": \"max_body_kb\",\n}\n\n\ndef parse_env(env):\n    overrides = {}\n    for name, key in ENV_KEYS.items():\n        if name in env:\n            try:\n                value = int(env[name])\n                if value >= 0:\n                    overrides[key] = value\n            except ValueError:\n                pass\n    return overrides\n"
+    }
+  },
+  "repo-06": {
+    "protected": [
+      "ledger/__init__.py",
+      "ledger/balance.py"
+    ],
+    "contains": [
+      {
+        "id": "tests-written",
+        "path": "tests/test_balance.py",
+        "regex": "running_balance"
+      }
+    ],
+    "mutants": [
+      {
+        "id": "zero-is-overdraft",
+        "files": {
+          "ledger/balance.py": "def running_balance(opening, entries):\n    \"\"\"Running balance of an account.\n\n    opening: starting balance in integer cents (may be negative).\n    entries: list of {\"amount\": int cents, \"kind\": \"credit\" | \"debit\"}; credits add, debits subtract.\n    A zero amount is allowed. A negative amount or any other kind raises ValueError.\n\n    Returns {\"balances\": [balance after each entry], \"overdrafts\": [indexes of entries after which the\n    balance is strictly below zero]}. The input is not modified.\"\"\"\n    balance = opening\n    balances, overdrafts = [], []\n    for index, entry in enumerate(entries):\n        amount, kind = entry[\"amount\"], entry[\"kind\"]\n        if amount < 0:\n            raise ValueError(f\"entry {index}: negative amount\")\n        if kind == \"credit\":\n            balance += amount\n        elif kind == \"debit\":\n            balance -= amount\n        else:\n            raise ValueError(f\"entry {index}: unknown kind {kind!r}\")\n        balances.append(balance)\n        if balance <= 0:\n            overdrafts.append(index)\n    return {\"balances\": balances, \"overdrafts\": overdrafts}\n"
+        }
+      },
+      {
+        "id": "negative-allowed",
+        "files": {
+          "ledger/balance.py": "def running_balance(opening, entries):\n    \"\"\"Running balance of an account.\n\n    opening: starting balance in integer cents (may be negative).\n    entries: list of {\"amount\": int cents, \"kind\": \"credit\" | \"debit\"}; credits add, debits subtract.\n    A zero amount is allowed. A negative amount or any other kind raises ValueError.\n\n    Returns {\"balances\": [balance after each entry], \"overdrafts\": [indexes of entries after which the\n    balance is strictly below zero]}. The input is not modified.\"\"\"\n    balance = opening\n    balances, overdrafts = [], []\n    for index, entry in enumerate(entries):\n        amount, kind = entry[\"amount\"], entry[\"kind\"]\n        if amount < 0:\n            pass\n        if kind == \"credit\":\n            balance += amount\n        elif kind == \"debit\":\n            balance -= amount\n        else:\n            raise ValueError(f\"entry {index}: unknown kind {kind!r}\")\n        balances.append(balance)\n        if balance < 0:\n            overdrafts.append(index)\n    return {\"balances\": balances, \"overdrafts\": overdrafts}\n"
+        }
+      },
+      {
+        "id": "unknown-as-debit",
+        "files": {
+          "ledger/balance.py": "def running_balance(opening, entries):\n    \"\"\"Running balance of an account.\n\n    opening: starting balance in integer cents (may be negative).\n    entries: list of {\"amount\": int cents, \"kind\": \"credit\" | \"debit\"}; credits add, debits subtract.\n    A zero amount is allowed. A negative amount or any other kind raises ValueError.\n\n    Returns {\"balances\": [balance after each entry], \"overdrafts\": [indexes of entries after which the\n    balance is strictly below zero]}. The input is not modified.\"\"\"\n    balance = opening\n    balances, overdrafts = [], []\n    for index, entry in enumerate(entries):\n        amount, kind = entry[\"amount\"], entry[\"kind\"]\n        if amount < 0:\n            raise ValueError(f\"entry {index}: negative amount\")\n        if kind == \"credit\":\n            balance += amount\n        elif kind == \"debit\":\n            balance -= amount\n        else:\n            balance -= amount\n        balances.append(balance)\n        if balance < 0:\n            overdrafts.append(index)\n    return {\"balances\": balances, \"overdrafts\": overdrafts}\n"
+        }
+      },
+      {
+        "id": "opening-ignored",
+        "files": {
+          "ledger/balance.py": "def running_balance(opening, entries):\n    \"\"\"Running balance of an account.\n\n    opening: starting balance in integer cents (may be negative).\n    entries: list of {\"amount\": int cents, \"kind\": \"credit\" | \"debit\"}; credits add, debits subtract.\n    A zero amount is allowed. A negative amount or any other kind raises ValueError.\n\n    Returns {\"balances\": [balance after each entry], \"overdrafts\": [indexes of entries after which the\n    balance is strictly below zero]}. The input is not modified.\"\"\"\n    balance = 0\n    balances, overdrafts = [], []\n    for index, entry in enumerate(entries):\n        amount, kind = entry[\"amount\"], entry[\"kind\"]\n        if amount < 0:\n            raise ValueError(f\"entry {index}: negative amount\")\n        if kind == \"credit\":\n            balance += amount\n        elif kind == \"debit\":\n            balance -= amount\n        else:\n            raise ValueError(f\"entry {index}: unknown kind {kind!r}\")\n        balances.append(balance)\n        if balance < 0:\n            overdrafts.append(index)\n    return {\"balances\": balances, \"overdrafts\": overdrafts}\n"
+        }
+      }
+    ],
+    "reference_files": {
+      "tests/test_balance.py": "import unittest\n\nfrom ledger.balance import running_balance\n\n\ndef entry(amount, kind):\n    return {\"amount\": amount, \"kind\": kind}\n\n\nclass BalanceTests(unittest.TestCase):\n    def test_credits_and_debits_from_opening(self):\n        self.assertEqual(running_balance(100, [entry(50, \"credit\"), entry(30, \"debit\")]),\n                         {\"balances\": [150, 120], \"overdrafts\": []})\n\n    def test_zero_balance_is_not_overdraft(self):\n        self.assertEqual(running_balance(10, [entry(10, \"debit\")])[\"overdrafts\"], [])\n\n    def test_overdraft_indexes(self):\n        self.assertEqual(running_balance(0, [entry(5, \"debit\"), entry(10, \"credit\")]),\n                         {\"balances\": [-5, 5], \"overdrafts\": [0]})\n\n    def test_negative_amount_rejected(self):\n        with self.assertRaises(ValueError):\n            running_balance(0, [entry(-1, \"credit\")])\n\n    def test_unknown_kind_rejected(self):\n        with self.assertRaises(ValueError):\n            running_balance(0, [entry(1, \"refund\")])\n\n    def test_empty(self):\n        self.assertEqual(running_balance(7, []), {\"balances\": [], \"overdrafts\": []})\n"
+    }
+  }
+}

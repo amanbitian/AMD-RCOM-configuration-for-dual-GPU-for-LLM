@@ -435,3 +435,13 @@ the bare `POST /api/unload {}` or `{"force": true}`: they stop every model, incl
 applications'. `released: false` means the lane was already empty or another application's model is
 there now, so nothing needs doing. The full rule is in
 [API_CONTRACT.md](API_CONTRACT.md#releasing-the-gpus-when-a-task-is-done).
+
+## Managed Three.js jobs
+
+For a local application that needs a Three.js asset, enable the optional Studio harness
+and submit a `threejs-asset` job. Use `GET /api/model-harness-compatibility` to select an
+already-loaded builder model and an optional reviewer on a different GPU. Poll the job URL
+until it reaches a terminal state, then use `result.artifact_url` to download `asset.mjs`.
+Import `createAsset` from that module and call `createAsset(THREE)` to get a `THREE.Group`.
+See the [managed agent jobs contract](API_CONTRACT.md#managed-agent-jobs) for the request
+format and status values.
