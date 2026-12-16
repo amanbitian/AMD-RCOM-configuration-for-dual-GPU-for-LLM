@@ -23,6 +23,7 @@ WATCHED_TABLES = (
     "runs", "deployments", "metric_samples", "clients", "projects", "agent_sessions", "coding_tasks", "tool_events",
     "training_runs", "training_steps", "training_events", "training_checkpoints", "hardware_samples",
     "system_samples", "host_samples", "hardware_alerts", "checkpoint_evals",
+    "jobs", "coding_sessions", "coding_events", "coding_changes",
 )
 
 
@@ -53,6 +54,19 @@ def table_counts(path: Path | str, tables: tuple[str, ...] = WATCHED_TABLES) -> 
                 for name in tables if name in existing}
     finally:
         connection.close()
+
+
+def lacks_column(path: Path | str, table: str, column: str) -> bool:
+    """True when an existing database has `table` without `column`, i.e. opening it will add the column."""
+    path = Path(path)
+    if not path.exists():
+        return False
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        columns = {row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')}
+    finally:
+        connection.close()
+    return bool(columns) and column not in columns
 
 
 def integrity_ok(path: Path | str) -> tuple[bool, str]:

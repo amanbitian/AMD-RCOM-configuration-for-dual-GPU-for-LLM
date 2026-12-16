@@ -1,5 +1,95 @@
 # Dual coding-agent setup
 
+## Built-in coding agent (dashboard)
+
+Open **Coding agent** in the dashboard to build a project with a local model, without an external tool.
+
+1. Give a project folder (an absolute path; tick *create* for a new one) and describe the task.
+2. Pick the model, GPU and thinking level. They can be changed on every follow-up message.
+3. The agent reads, searches, creates folders, and writes, edits and deletes files inside that folder only. Under
+   **Shell commands**, choose **Ask me before each command** (default), **Auto-approve commands**, or **Never run
+   commands**. Your selection applies to the task or follow-up you send, including its reviews. The dashboard
+   resets auto-approval when you reload it.
+4. Under **Second model**, choose a reviewer for the other GPU, or keep the first model as its own reviewer. With
+   *review* on, the work is only **Completed** when a reviewer passes it. The reviewer (the same model in a fresh
+   conversation, or a different one) reads the files and can run checks, but cannot change anything. What it finds goes
+   back to the developer, for up to three reviews (you can choose 1 to 6). Work that has not passed, or that could not
+   be reviewed, is **Incomplete**, and says why. Studio also parses the changed Python, JSON, TOML and JavaScript files
+   itself. A pass is still a model's opinion: run the code yourself before relying on it.
+
+The session shows how full the model's **context window** is and the agent's **task list**. When the window is nearly
+full the conversation is replaced once by a summary (the request, the task list, the files, command results and the
+model's own notes) and the work carries on; nothing is lost from the transcript. Models the agent loads itself get up to
+64K tokens of context if they fit (`coding_context` under `[policy]`). A model that is already loaded keeps the size it
+has. To choose the size yourself, use **Context window** in the form: it shows what fits each GPU, and the agent loads
+the model again, when it is idle, if it was loaded with a different size.
+
+With **Work in stages** on, the agent splits a large task into stages, tests each one before it goes on, and loses little
+if it is interrupted. A run that stops early is still reviewed once, to show what is left, and **Continue** carries on
+with it. The session warns you when the model's memory is nearly full or cannot be freed.
+
+**Undo** restores the files the agent changed with its file tools. It does not reverse what an approved command did, and
+it leaves a file alone if something else changed it afterwards. An approved command is a normal shell command with your
+user's access, not confined to the project folder, so read it before allowing it.
+
+Every model call is saved as a run with `source = "coding_agent"` (filter **Run history** by source) and every tool call
+as a tool event. The full transcript is in `coding_agent.sqlite3`, and file backups are in `coding_agent_backups/`,
+both in the data folder. Set `coding_agent_enabled = false` under `[project]` to turn the section off.
+
+Small models can get stuck. A reply that repeats itself is stopped and retried without thinking, and an agent that goes
+in circles is stopped. If that happens, send a follow-up or use a larger model.
+
+### Harness
+
+The harness is the program that turns the model's replies into file changes and commands. Pick one under **Harness**;
+it can change on every follow-up.
+
+| Harness | Default for | Install |
+| --- | --- | --- |
+| Studio | Every model except Qwen 4 | Built in |
+| Qwen Code | Qwen 4 models, when installed | `npm install -g @qwen-code/qwen-code` |
+| OpenCode | - | `npm install -g opencode-ai` |
+| Claude Code (experimental) | - | `npm install -g @anthropic-ai/claude-code`, or its VS Code extension |
+
+All of them use the local model you chose, never an account or a cloud model. Anthropic does not support Claude Code
+with other models, so it may break when it is updated.
+
+Studio passes on their model requests, so the GPU, thinking level and run history work as usual. Their file changes
+must be inside the project folder and can be undone, and **Shell commands** applies to them. One exception: if the
+project has its own `.qwen` folder or `.mcp.json`, Qwen Code ignores those settings but may run commands it knows only
+read (such as `git --version`) without asking under **Ask me before each command**. A harness is an ordinary program
+running with your user's access; Studio answers its permission requests but does not sandbox it.
+
+They need a context window of at least 24K. Studio's own harness has the smallest prompt, so it leaves the most room.
+
+Click **Context window** in a session to see what fills it.
+
+### Internet traffic
+
+Models cannot browse by themselves: Studio gives them no web tool. The commands they run and the harnesses can connect
+to the internet, and **Internet traffic** in the dashboard shows where, with history. Two things record it:
+
+- Commands and harnesses are told to use a proxy that Studio runs on this computer. It records the site, the time and
+  the amounts. HTTPS is encrypted, so pages and what was sent are not visible.
+- Programs that ignore the proxy are found in Windows' or Linux's list of open connections, along with model servers,
+  LM Studio and Studio itself. This needs `psutil`, shows an address instead of a name, has no amounts, and can miss
+  connections shorter than about a second (five seconds while the coding agent is idle).
+
+It watches and does not block. A program the agent leaves running after its command ends is no longer recorded, nor are
+the external tools described below. If this computer already uses a proxy (`HTTPS_PROXY`), Studio leaves it alone and
+only the second way works.
+
+To show countries, save a list of addresses as `ip-country.csv` in the data folder, with lines of `start,end,code`. DB-IP's
+free "IP to Country Lite" file has that form. Studio never sends addresses anywhere to look them up.
+
+## Studio harness and external agents
+
+The optional [Studio harness](API_CONTRACT.md#managed-agent-jobs) manages Three.js
+asset jobs on models you already loaded. Enable it under `[project]` with
+`agent_jobs_enabled = true`, then restart the service. The final step of the local
+Setup wizard can generate a Studio job request using its developer and QA lanes.
+The wizard also provides connection settings for your external coding tools.
+
 Dual GPU Studio can serve two coding agents at the same time while keeping the existing
 evaluation and dashboard metrics intact. The recommended pairing is **Cline** as the developer
 and **OpenCode** as the independent QA/reviewer. Put them on separate GPU lanes and separate Git

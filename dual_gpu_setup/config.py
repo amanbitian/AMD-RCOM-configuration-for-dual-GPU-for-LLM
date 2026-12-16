@@ -40,6 +40,10 @@ class ProjectConfig:
     # relative to this config file. Point both operating systems' configs at one folder on a partition both mount
     # to keep a single shared store. Empty = ./chat_runs next to the config file.
     data_dir: str = ""
+    agent_jobs_enabled: bool = False
+    # The dashboard's coding agent: a local model that reads and writes files in a folder you choose. Localhost only.
+    coding_agent_enabled: bool = True
+    internet_traffic_enabled: bool = True
 
 
 @dataclass(slots=True)
@@ -134,6 +138,9 @@ class PolicyConfig:
     # servers no longer resident and pages them back with a 1-token request on a reserved slot.
     residency_guard: bool = True
     residency_check_seconds: float = 15.0
+    # Context window the dashboard's coding agent asks for when it loads a model itself. A model that does not fit with
+    # it loads at its usual size instead; one already loaded is used as it is. 0 = always the usual size.
+    coding_context: int = 65536
 
 
 @dataclass(slots=True)
@@ -186,6 +193,7 @@ class ModelConfig:
     # Kept at the end so existing callers that construct ModelConfig positionally retain
     # their field ordering; configuration loading uses this by keyword.
     spec_type: str = ""
+    offload_gb: float = 0.0  # weights moved to system RAM for this load, because they did not fit the GPU
 
 
 @dataclass(slots=True)
@@ -278,6 +286,15 @@ def load_config(path: str | Path) -> AppConfig:
     retention_days = project_raw.get("context_retention_days", project_defaults.context_retention_days)
     if type(retention_days) is not int or retention_days < 1:
         raise SystemExit("project.context_retention_days must be a positive integer.")
+    agent_jobs_enabled = project_raw.get("agent_jobs_enabled", False)
+    if type(agent_jobs_enabled) is not bool:
+        raise SystemExit("project.agent_jobs_enabled must be true or false.")
+    internet_traffic_enabled = project_raw.get("internet_traffic_enabled", True)
+    if type(internet_traffic_enabled) is not bool:
+        raise SystemExit("project.internet_traffic_enabled must be true or false.")
+    coding_agent_enabled = project_raw.get("coding_agent_enabled", True)
+    if type(coding_agent_enabled) is not bool:
+        raise SystemExit("project.coding_agent_enabled must be true or false.")
     project = ProjectConfig(
         name=str(project_raw.get("name", project_defaults.name)),
         suite_prefix=str(project_raw.get("suite_prefix", project_defaults.suite_prefix)),
@@ -293,6 +310,9 @@ def load_config(path: str | Path) -> AppConfig:
         default_project=str(project_raw.get("default_project", project_defaults.default_project)) or "unassigned",
         exchange_dir=_expand(str(project_raw.get("exchange_dir", ""))),
         data_dir=_expand(str(project_raw.get("data_dir", ""))),
+        agent_jobs_enabled=agent_jobs_enabled,
+        coding_agent_enabled=coding_agent_enabled,
+        internet_traffic_enabled=internet_traffic_enabled,
     )
     policy = PolicyConfig(
         vram_safety_fraction=float(policy_raw.get("vram_safety_fraction", policy_defaults.vram_safety_fraction)),
@@ -330,6 +350,7 @@ def load_config(path: str | Path) -> AppConfig:
         auto_load_models=bool(policy_raw.get("auto_load_models", policy_defaults.auto_load_models)),
         residency_guard=bool(policy_raw.get("residency_guard", policy_defaults.residency_guard)),
         residency_check_seconds=float(policy_raw.get("residency_check_seconds", policy_defaults.residency_check_seconds)),
+        coding_context=max(0, int(policy_raw.get("coding_context", policy_defaults.coding_context))),
     )
     if policy.load_mode not in {"none", "mmap", "auto"}:
         raise SystemExit(f"policy.load_mode must be 'none', 'mmap' or 'auto', got {policy.load_mode!r}")

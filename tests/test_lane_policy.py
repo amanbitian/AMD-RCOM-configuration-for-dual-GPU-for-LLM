@@ -129,6 +129,29 @@ def test_lane_replace_preserves_other_gpu(tmp_path):
     assert {server["target"] for server in status["servers"]} == {"9070xt", "r9700"}
 
 
+def test_lane_replace_forwards_reasoning_settings():
+    """A client restoring a lane it borrowed can load the model in Coding agent mode again."""
+    manager = object.__new__(app.DeploymentManager)
+    manager.config = SimpleNamespace(lanes=[LaneConfig("r9700", "R9700", "R9700", 32, 8081)])
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def validate(_mode, profile):
+        seen.append(profile)
+        raise Stop
+
+    manager._validate_profile = validate
+    with pytest.raises(Stop):
+        manager.deploy_lane_for_client("qwen", "r9700", 32768, reasoning_mode="auto", reasoning_budget=-1)
+    with pytest.raises(Stop):
+        manager.deploy_lane_for_client("qwen", "r9700", 32768)
+    assert seen[0]["model"] == {"model": "qwen", "lane": "r9700", "context_window": 32768,
+                                "reasoning_mode": "auto", "reasoning_budget": -1}
+    assert "reasoning_mode" not in seen[1]["model"] and "reasoning_budget" not in seen[1]["model"]
+
+
 def _lane_replace_manager(tmp_path, active_profile, handles_spec, new_model_name):
     """Build a DeploymentManager wired to fake processes, ready for one lane replacement."""
     class FakeProcess:

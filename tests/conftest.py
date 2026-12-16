@@ -177,11 +177,14 @@ def live_app(tmp_path: Path):
     """Factory: live_app(extra_toml="") -> LiveApp. Extra TOML is appended to the example config."""
     created: list[LiveApp] = []
 
-    def make(extra_toml: str = "") -> LiveApp:
+    def make(extra_toml: str = "", *, project_toml: str = "") -> LiveApp:
         import app
 
         config = tmp_path / f"config{len(created)}.toml"
-        config.write_text(_EXAMPLE.read_text(encoding="utf-8") + "\n" + extra_toml, encoding="utf-8")
+        example = _EXAMPLE.read_text(encoding="utf-8")
+        if project_toml:
+            example = example.replace("[project]\n", f"[project]\n{project_toml}\n", 1)
+        config.write_text(example + "\n" + extra_toml, encoding="utf-8")
         state = app.ApplicationState(config, tmp_path / f"data{len(created)}")
         server = app.ChatbotHTTPServer(("127.0.0.1", 0), state)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -57,6 +57,18 @@ def test_no_silent_caps_or_unsupported_levels(payload, budget, mode, match):
                        default_effort="default", server_budget=budget, server_mode=mode)
 
 
+@pytest.mark.parametrize("budget,mode", [(0, "off"), (8192, "on"), (-1, "off"), (-1, "auto")])
+def test_a_request_with_thinking_off_is_served_by_any_deployment(budget, mode):
+    """Apps such as SutraMotion ask for structured output with thinking off; the load mode does not matter."""
+    original = {"messages": [], "chat_template_kwargs": {"enable_thinking": False},
+                "response_format": {"type": "json_object"}}
+    result, info = coding_request(original, capabilities=template_reasoning(QWEN_TEMPLATE),
+                                  default_effort="default", server_budget=budget, server_mode=mode)
+    assert result["chat_template_kwargs"] == {"enable_thinking": False}
+    assert result["response_format"] == {"type": "json_object"}
+    assert info["effective_effort"] == "none"
+
+
 def test_coding_deploy_overrides_legacy_budget_and_off_policy(gguf_writer):
     path = gguf_writer("qwen.gguf", {"tokenizer.chat_template": QWEN_TEMPLATE})
     manager = object.__new__(app.DeploymentManager)

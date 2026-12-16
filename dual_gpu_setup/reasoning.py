@@ -30,7 +30,17 @@ def template_reasoning(template: str, architecture: str = "") -> dict[str, Any]:
     levels = sorted(set(levels), key=lambda level: order.index(level) if level in order else len(order))
     return {"efforts": ["default", *levels], "default_effort": default,
             "budget_tokens": None, "budget_policy": "model_controlled",
-            "source": "gguf_template" if template else "unavailable"}
+            "source": "gguf_template" if template else "unavailable",
+            "thinking_toggle": "enable_thinking" in template}
+
+
+def thinking_choices(capabilities: dict[str, Any]) -> list[str]:
+    """The thinking levels a user can pick for this model: its native efforts, plus "off" when the template can
+    switch thinking off."""
+    levels = list(capabilities.get("efforts") or ["default"])
+    if capabilities.get("thinking_toggle") and "off" not in levels:
+        levels.append("off")
+    return levels
 
 
 @lru_cache(maxsize=128)
@@ -52,8 +62,13 @@ def model_reasoning(path: Path) -> dict[str, Any]:
 def coding_request(payload: dict[str, Any], *, capabilities: dict[str, Any],
                    default_effort: str, server_budget: int, server_mode: str) -> tuple[dict[str, Any], dict[str, Any]]:
     # llama-server treats request budget=-1 as "inherit server budget", so a
-    # capped deployment cannot be made unlimited with a request override.
-    if server_budget != -1 or server_mode == "off":
+    # capped deployment cannot be made unlimited with a request override. A request
+    # that switches thinking off needs no thinking at all, so any deployment can serve
+    # it: apps that want structured output without reasoning use this endpoint too.
+    requested = dict(payload.get("chat_template_kwargs") or {})
+    thinking_off = (requested.get("enable_thinking") is False
+                    or payload.get("reasoning_effort", requested.get("reasoning_effort")) in {"none", "off"})
+    if not thinking_off and (server_budget != -1 or server_mode == "off"):
         raise ValueError("Reload this model in Coding agent mode (reasoning auto, budget -1) to use uncapped native reasoning.")
     result = dict(payload)
     for key in ("reasoning_budget", "reasoning_budget_tokens", "thinking_budget_tokens"):

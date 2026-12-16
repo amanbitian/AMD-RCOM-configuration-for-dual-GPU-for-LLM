@@ -1,5 +1,88 @@
 # Changelog
 
+## 2026-12-10 - Coding agent: work that is cut short
+
+- **Work in stages** (`"stages": true`): the agent ends each stage with a test, and Studio then asks for the next one.
+- A run that stops early is reviewed once, so you can see what is left. It stays unfinished whatever the reviewer says.
+- **Continue** picks up an interrupted, failed or stopped session with its own settings. A harness whose run failed starts
+  with a fresh memory, and gets the original task in full.
+- The session warns when a harness cannot free up its memory, or when its memory is nearly full, and shows when it has
+  freed some. `GET /api/coding-agent/sessions/{id}` returns it as `warning`.
+
+## 2026-12-10 - Long Qwen Code runs no longer stop when the context fills up
+
+- A harness request that turns thinking off no longer gets the session's thinking level as well. Qwen 4 refused the
+  two together, so Qwen Code could not compress its context and the run failed.
+
+## 2026-12-10 - Change the command setting of a running coding session
+
+- The session panel has a **Shell commands in this session** setting, and **Auto-run all** beside Run it and Reject.
+  `POST /api/coding-agent/sessions/<id>/commands` with `{"command_mode": "ask" | "auto" | "off"}`.
+
+## 2026-12-10 - Models too big for a GPU can use system RAM
+
+- When you choose a GPU in the dashboard or the coding agent and the model does not fit, Studio now keeps part of it in
+  system RAM instead of refusing: the experts of a mixture-of-experts model (`--n-cpu-moe`), else whole layers. The form
+  shows how much, and asks first. It is still refused when system RAM is short.
+- Programs that use the API are refused as before, unless a deploy says `"ram_offload": true` next to the model.
+  `/api/load-plan` takes `offload=1` and returns `offload_gb`. Models placed by hand (`extra_args`) are left alone.
+
+## 2026-12-10 - Compare models in the coding agent
+
+- Analytics has a **Coding agent: model comparison** table: speed, and how much work passed review, for each model, GPU,
+  harness and job. `/api/dashboard` returns it as `coding_models`. Runs now record their harness.
+- The Coding agent form shows the reviewer as a **Second model** section, with its own context window.
+
+## 2026-12-10 - Internet traffic
+
+- New **Internet traffic** page: which sites the coding agent's commands and harnesses, the model servers, LM Studio and
+  Studio connected to, when, and how much they sent and received. It is kept in `internet_traffic.sqlite3`.
+- New `GET /api/internet-traffic`. Turn it off with `internet_traffic_enabled = false` under `[project]`.
+
+## 2026-12-10 - Coding agent: choose the harness
+
+- The Coding agent form has a **Harness** list: Studio's own, Qwen Code, OpenCode or Claude Code (experimental). Qwen
+  Code is the default for Qwen 4 models when it is installed, Studio's for the rest. Reviews always use Studio's.
+- Every harness works with the local model you picked. Studio handles its model requests, command approval, file
+  backups, Undo and run history.
+- The context meter opens to show what fills the window: messages, files and command output, tools, system prompt and
+  free space.
+- The coding agent now passes the chosen context window on when it loads the model.
+
+## 2026-12-10 - Choose the context window when loading a model
+
+- The Chat load screen, the Coding agent form and the setup wizard have a **Context window** list up to the model's own
+  limit, or a custom size. Each size says whether it fits the chosen GPU.
+- A bar for each GPU shows the model, its context and other apps against the GPU's memory, what does not fit and goes to
+  system RAM, and the largest size that fits comfortably. Splitting one model over both GPUs shows each GPU's share.
+- Loading asks first when part of a model would land in system RAM. A load that would be refused is stopped before
+  anything already loaded is unloaded for it.
+- The coding agent loads a model again when a different size is chosen; "Automatic" keeps using it as loaded.
+- New `GET /api/load-plan`. Partial reads of a GGUF header are remembered until the file changes.
+
+## 2026-12-10 - Coding agent: memory and reviews
+
+- The agent keeps what it has read. Its conversation is compacted once, with notes, when the context window is nearly
+  full, instead of being trimmed on every turn. Trimming made it read the same files over and over, and made the server
+  process the whole prompt again each time.
+- "Completed" now means a reviewer passed the work. Findings go back to the developer for up to three reviews. Before,
+  an unclear or skipped review counted as completed.
+- Models loaded for the agent get up to 64K of context when they fit: new `[policy] coding_context`.
+- A model that cannot fit its GPU is refused when the session starts, not after the work is done.
+- Replies that repeat themselves are stopped, as are agents that go in circles.
+- The session shows a context meter, the task list and each review. `coding_agent.sqlite3` gains two tables; older
+  builds still open it.
+
+## 2026-12-07 - Coding agent and Overview date filter
+
+- New **Coding agent** section: a local model creates folders and files in a project folder you choose, with a model,
+  GPU and thinking level per message, per-command approval, a verification pass and Undo. See `CODING_AGENTS.md`.
+- Its model calls are saved with `source = "coding_agent"`; Run history can filter by source.
+- The `runs` table gains a nullable `source` column. The schema version is unchanged, so older builds still open the
+  database. The first start takes a verified `pre-coding-agent` backup before adding it.
+- Overview has a date filter (All time, Today, Yesterday, 7 days, 30 days, or From/To), shared with Analytics. Days
+  follow the browser's time zone.
+
 ## 2026-11-21 - Clearer training status flags
 
 - Run status flags use plain words with a hover explanation, and a status legend sits above the runs table. A run
