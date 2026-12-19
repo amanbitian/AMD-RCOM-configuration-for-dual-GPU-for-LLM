@@ -150,6 +150,7 @@ def parse_fdinfo(text: str) -> dict[str, Any] | None:
     return {
         "client": (fields.get("drm-driver"), fields.get("drm-pdev"), fields.get("drm-client-id")),
         "vram": number("drm-memory-vram"),
+        "resident_vram": number("drm-resident-vram") if "drm-resident-vram" in fields else number("drm-memory-vram"),
         "gtt": number("drm-memory-gtt"),
         "engine_ns": number("drm-engine-gfx") + number("drm-engine-compute"),
     }
@@ -166,22 +167,34 @@ class LinuxGpuProbe:
         return []  # HIP's free-memory figure on Linux already covers every process on the device
 
     def process_adapter_memory(self, pids: list[int]) -> dict[int, dict[str, float]]:
-        return {}  # amdgpu does not move a process's VRAM to system RAM behind its back
+        usage = {}
+        for pid in set(pids):
+            per_bus: dict[str, float] = {}
+            for client in self._clients(pid).values():
+                bus = client["client"][1]
+                if bus:
+                    per_bus[bus.lower()] = per_bus.get(bus.lower(), 0.0) + client["resident_vram"] / 1024**3
+            if per_bus:
+                usage[pid] = per_bus
+        return usage
+
+    def _clients(self, pid: int) -> dict[Any, dict[str, Any]]:
+        try:
+            entries = list((self.root / str(pid) / "fdinfo").iterdir())
+        except OSError:
+            return {}
+        clients = {}
+        for entry in entries:
+            text = _read(entry)
+            parsed = parse_fdinfo(text) if text and "drm-driver" in text else None
+            if parsed:
+                clients[parsed["client"]] = parsed
+        return clients
 
     def process_metrics(self, pids: list[int]) -> dict[int, dict[str, float]]:
         results: dict[int, dict[str, float]] = {}
         for pid in sorted(set(pids)):
-            fdinfo = self.root / str(pid) / "fdinfo"
-            try:
-                entries = list(fdinfo.iterdir())
-            except OSError:
-                continue
-            clients: dict[Any, dict[str, Any]] = {}
-            for entry in entries:
-                text = _read(entry)
-                parsed = parse_fdinfo(text) if text and "drm-driver" in text else None
-                if parsed:
-                    clients[parsed["client"]] = parsed
+            clients = self._clients(pid)
             if not clients:
                 continue
             now = time.monotonic()

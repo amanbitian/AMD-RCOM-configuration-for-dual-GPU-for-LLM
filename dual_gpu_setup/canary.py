@@ -1,34 +1,30 @@
-"""Correctness canary for a model split across both GPUs.
-
-Splitting a model buys capacity, not speed, and on some llama.cpp builds the split output is silently corrupt
-(the b11699 ROCm build produced garbage). A server that loaded and answers /health proves nothing about that, so
-after a split load a fixed prompt is sent twice at temperature 0:
-
-  * greedy decoding must be deterministic (two different answers = unstable compute across the cards);
-  * the answer must not be degenerate (empty, mostly non-text bytes, or one repeated token).
-
-Whether the answer is the *expected* one is reported but not required, since a base or reasoning model may word
-it differently. Policy `split_canary` = "off" | "warn" (default: record the failure) | "refuse" (stop the server).
-"""
+"""Qualify split inference with deterministic prompts and known answers."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
+from pathlib import Path
 from typing import Any
 from urllib import request as urlrequest
 
-CANARY_PROMPT = "What is 12 plus 15? Reply with just the number."
-EXPECTED = "27"
+CASES = {
+    "sum": ("What is 12 plus 15? Reply with just the number.", "27"),
+    "copy": ("Repeat the text inside the brackets exactly, without the brackets: [maple-river-41]", "maple-river-41"),
+    "order": ("Sort these letters in alphabetical order and reply with only the three letters, without spaces: C A B", "abc"),
+}
+REFERENCE_VERSION = 1
 
 
-def _ask(base_url: str, model: str, timeout: float) -> str:
-    body = json.dumps({"model": model, "messages": [{"role": "user", "content": CANARY_PROMPT}], "temperature": 0,
-                       "top_k": 1, "seed": 1, "max_tokens": 24, "stream": False}).encode()
+def _ask(base_url: str, model: str, timeout: float, prompt: str) -> str:
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
+                       "top_k": 1, "seed": 1, "max_tokens": 96, "stream": False, "cache_prompt": False,
+                       "chat_template_kwargs": {"enable_thinking": False}}).encode()
     req = urlrequest.Request(f"{base_url}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
     with urlrequest.urlopen(req, timeout=timeout) as response:  # noqa: S310 - loopback llama-server
         message = json.loads(response.read().decode("utf-8"))["choices"][0]["message"]
-    return str(message.get("content") or message.get("reasoning_content") or "")
+    return str(message.get("content") or "")
 
 
 def degenerate(text: str) -> str | None:
@@ -46,21 +42,57 @@ def degenerate(text: str) -> str | None:
     return None
 
 
-def run_split_canary(base_url: str, model: str, timeout: float = 60.0) -> dict[str, Any]:
-    result: dict[str, Any] = {"ok": False, "expected_answer_seen": False, "detail": ""}
+def _normalized(answer: str) -> str:
+    return answer.strip().strip("`'\".").strip().casefold()
+
+
+def run_split_canary(base_url: str, model: str, timeout: float = 60.0,
+                     reference: Path | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {"ok": False, "expected_answer_seen": False, "detail": "",
+                              "reference": str(reference) if reference else "known answers"}
     try:
-        first, second = _ask(base_url, model, timeout), _ask(base_url, model, timeout)
+        expected = {key: answer for key, (_, answer) in CASES.items()}
+        if reference:
+            data = json.loads(reference.read_text(encoding="utf-8"))
+            if data.get("version") != REFERENCE_VERSION or data.get("model") != model:
+                raise ValueError("Reference version or model does not match this split.")
+            if not isinstance(data.get("answers"), dict) or data["answers"].keys() != CASES.keys():
+                raise ValueError("Reference does not cover the current canary prompts.")
+            expected = data["answers"]
+        for key, (prompt, _) in CASES.items():
+            first = _ask(base_url, model, timeout, prompt)
+            second = _ask(base_url, model, timeout, prompt)
+            problem = degenerate(first) or degenerate(second)
+            if problem or first != second or _normalized(first) != _normalized(expected[key]):
+                result["sample"] = first[:120]
+                result["detail"] = f"{key}: " + (problem or (
+                    "greedy output changed between repeated requests" if first != second
+                    else "output disagrees with the reference"))
+                return result
     except Exception as exc:  # noqa: BLE001 - an unreachable or erroring server fails the canary
-        result["detail"] = f"canary request failed: {type(exc).__name__}: {exc}"
+        result["detail"] = f"canary failed: {type(exc).__name__}: {exc}"
         return result
-    result["sample"] = first[:120]
-    result["expected_answer_seen"] = EXPECTED in first
-    problem = degenerate(first) or degenerate(second)
-    if problem:
-        result["detail"] = f"split output looks corrupt ({problem}): {first[:80]!r}"
-    elif first != second:
-        result["detail"] = f"greedy output is not deterministic across two identical requests: {first[:60]!r} vs {second[:60]!r}"
-    else:
-        result["ok"] = True
-        result["detail"] = "deterministic, coherent output"
+    result.update(ok=True, expected_answer_seen=True, detail="All prompts matched the reference twice.")
     return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Capture canary outputs from a known-good local llama-server.")
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    answers = {}
+    for key, (prompt, _) in CASES.items():
+        first = _ask(args.url.rstrip("/"), args.model, 60, prompt)
+        second = _ask(args.url.rstrip("/"), args.model, 60, prompt)
+        if degenerate(first) or first != second:
+            parser.error(f"The reference server returned unstable or unreadable output for {key}.")
+        answers[key] = first
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump({"version": REFERENCE_VERSION, "model": args.model, "answers": answers}, stream, indent=2)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

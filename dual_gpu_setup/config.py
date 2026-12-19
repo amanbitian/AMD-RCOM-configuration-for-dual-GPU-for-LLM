@@ -106,8 +106,8 @@ class PolicyConfig:
     no_mmproj: bool = True
     jinja: bool = True
     kill_busy_ports: bool = True
-    # correctness check after a model is split across both GPUs: "off", "warn" (record a failure) or "refuse" (stop it)
-    split_canary: str = "warn"
+    # Kept for compatibility with existing config readers. Split startup always requires the canary.
+    split_canary: str = "refuse"
     # Hide the other GPU from a single-lane server (HIP_VISIBLE_DEVICES) so it cannot even enumerate it. Off by default:
     # enable only after the real-hardware isolation test (`pytest -m rocm_hardware`) passes on this machine.
     isolate_single_lane: bool = False
@@ -194,6 +194,8 @@ class ModelConfig:
     # their field ordering; configuration loading uses this by keyword.
     spec_type: str = ""
     offload_gb: float = 0.0  # weights moved to system RAM for this load, because they did not fit the GPU
+    split_canary_reference: str = ""
+    brilliance_root: str = ""
 
 
 @dataclass(slots=True)
@@ -331,7 +333,7 @@ def load_config(path: str | Path) -> AppConfig:
         no_mmproj=bool(policy_raw.get("no_mmproj", policy_defaults.no_mmproj)),
         jinja=bool(policy_raw.get("jinja", policy_defaults.jinja)),
         kill_busy_ports=bool(policy_raw.get("kill_busy_ports", policy_defaults.kill_busy_ports)),
-        split_canary=str(policy_raw.get("split_canary", policy_defaults.split_canary)).lower(),
+        split_canary=policy_defaults.split_canary,
         isolate_single_lane=bool(policy_raw.get("isolate_single_lane", policy_defaults.isolate_single_lane)),
         auto_restart=bool(policy_raw.get("auto_restart", policy_defaults.auto_restart)),
         auto_restart_max=int(policy_raw.get("auto_restart_max", policy_defaults.auto_restart_max)),
@@ -396,11 +398,14 @@ def load_config(path: str | Path) -> AppConfig:
             pin_lane=str(item.get("pin_lane", "")),
             multi_gpu=bool(item.get("multi_gpu", False)),
             tensor_split=str(item.get("tensor_split", "")),
+            split_canary_reference=str(config_path.parent / _expand(item["split_canary_reference"]))
+            if item.get("split_canary_reference") else "",
             extra_args=[str(value) for value in item.get("extra_args", [])],
             threads=int(item.get("threads", 0)),
             ubatch_size=int(item.get("ubatch_size", 0)),
             host=str(item.get("host", "")),
             tags=[str(value) for value in item.get("tags", [])],
+            brilliance_root=str(config_path.parent / _expand(item["brilliance_root"])) if item.get("brilliance_root") else "",
         )
         for item in raw.get("models", [])
     ]
@@ -464,6 +469,8 @@ def _load_evaluation(raw: dict[str, Any]) -> EvaluationConfig:
 
 
 def validate_config(config: AppConfig) -> None:
+    from dual_gpu_setup.lmstudio import pci_address
+
     if config.evaluation.enabled and config.evaluation.lane not in {lane.key for lane in config.lanes}:
         raise SystemExit(f"[evaluation] lane '{config.evaluation.lane}' is not a configured lane.")
     if not 1 <= len(config.lanes) <= 2:
@@ -474,6 +481,14 @@ def validate_config(config: AppConfig) -> None:
     lane_keys = {lane.key for lane in config.lanes}
     if len(lane_keys) != len(config.lanes):
         raise SystemExit("Lane keys must be unique.")
+    seen_buses = set()
+    for lane in config.lanes:
+        if lane.pci_bus:
+            bus = pci_address(lane.pci_bus)
+            if not bus or lane.pci_bus not in {bus, bus[5:]} or bus in seen_buses:
+                raise SystemExit("Configured lane PCI addresses must be valid and distinct.")
+            seen_buses.add(bus)
+            lane.pci_bus = bus
 
     seen_ports: set[int] = set()
     for lane in config.lanes:
@@ -483,6 +498,14 @@ def validate_config(config: AppConfig) -> None:
     for model in config.models:
         if model.pin_lane and model.pin_lane not in lane_keys:
             raise SystemExit(f"Model '{model.name}' pins unknown lane '{model.pin_lane}'.")
+        if model.brilliance_root:
+            lane = next((lane for lane in config.lanes if lane.key == model.pin_lane), None)
+            if (lane is None or lane.backend != "rocm" or not lane.pci_bus or model.multi_gpu
+                    or Path(model.path).suffix.lower() != ".rad" or model.size_gb <= 0 or model.ctx_size < 256
+                    or model.spec_type not in {"", "draft-dflash"} or model.draft_model
+                    or model.extra_args or model.offload_gb):
+                raise SystemExit(f"Brilliance model '{model.name}' requires a .rad file, one PCI-pinned ROCm lane, "
+                                 "explicit context and VRAM budget, and either draft-dflash or no drafting.")
         spec_types = {part.strip() for part in model.spec_type.split(",") if part.strip()}
         valid_spec_types = {
             "draft-simple", "draft-eagle3", "draft-mtp", "draft-dflash", "draft-dspark",

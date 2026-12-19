@@ -5,6 +5,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -75,6 +76,49 @@ def test_old_or_unprobed_builds_get_an_unchanged_command(tmp_path):
 def test_explicit_fit_in_extra_args_wins(tmp_path):
     command = _process(tmp_path, NEW_BUILD, ["--fit", "on"]).build_command()
     assert command.count("--fit") == 1 and command[command.index("--fit") + 1] == "on"
+
+
+def test_split_start_and_restart_gate_serving_on_the_canary(tmp_path, monkeypatch):
+    from dual_gpu_setup import server, split
+
+    process = _process(tmp_path, NEW_BUILD)
+    process.split_placement = SimpleNamespace()
+    stopped = Mock()
+    monkeypatch.setattr(LlamaServerProcess, "_verify_placement", lambda _self: None)
+    monkeypatch.setattr(LlamaServerProcess, "_wait_ready", lambda _self: None)
+    monkeypatch.setattr(LlamaServerProcess, "stop", lambda _self: stopped())
+    monkeypatch.setattr(server, "validate_model_files", lambda *_: None)
+    monkeypatch.setattr(server, "backend_env", lambda *_: {})
+    monkeypatch.setattr(server, "runtime_dir", lambda *_: tmp_path)
+    monkeypatch.setattr(server, "_port_is_free", lambda *_: True)
+    monkeypatch.setattr(server, "subprocess", SimpleNamespace(
+        Popen=lambda *_args, **_kwargs: SimpleNamespace(pid=123), STDOUT=subprocess.STDOUT,
+    ))
+    monkeypatch.setattr(split, "split_free_vram", lambda *_args, **_kwargs: None)
+    canary = Mock(side_effect=[{"ok": True}, {"ok": False, "detail": "wrong answer"}])
+    monkeypatch.setattr(server, "run_split_canary", canary)
+    process.config.policy.kill_busy_ports = False
+    process.config.policy.settle_seconds_after_restart = 0
+    process.config.policy.split_canary = "warn"  # a legacy setting cannot let a failed check pass
+    process.start()
+    process._log_handle.close()
+    try:
+        with pytest.raises(RuntimeError, match="failed the split correctness canary"):
+            process.restart()
+        assert not process.split_canary_result["ok"] and canary.call_count == 2
+        assert stopped.call_count == 2
+    finally:
+        process._log_handle.close()
+
+
+def test_split_rejects_missing_process_residency_even_when_total_is_high(tmp_path, monkeypatch):
+    process = _process(tmp_path, NEW_BUILD)
+    process.device = "ROCm0,ROCm1"
+    process.split_placement = SimpleNamespace(lanes=tuple(process.config.lanes),
+                                             weights={"r9700": 20.0, "9070xt": 10.0})
+    monkeypatch.setattr(LlamaServerProcess, "resident_by_lane", lambda _self: {"r9700": 30.0})
+    with pytest.raises(RuntimeError, match="on 9070xt"):
+        process._verify_placement()
 
 
 MEMORY_BUILD = RuntimeInfo("llama-server.exe", "llama.cpp",

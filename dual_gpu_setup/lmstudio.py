@@ -244,6 +244,41 @@ def list_devices(config: AppConfig, backend: str) -> list[tuple[str, str]]:
 
 
 DEVICE_MEMORY_RE = re.compile(r"\((\d+) MiB, (\d+) MiB free\)")
+PCI_ADDRESS_RE = re.compile(r"(?<![\w:])(?:[0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7](?!\w)", re.I)
+
+
+def pci_address(value: str) -> str:
+    match = PCI_ADDRESS_RE.search(value or "")
+    if match is None:
+        return ""
+    address = match[0].lower()
+    return f"0000:{address}" if len(address) == 7 else address
+
+
+def match_adapter(lane: LaneConfig, adapters: list[dict[str, Any]]) -> dict[str, Any] | None:
+    bus = pci_address(lane.pci_bus)
+    if bus:
+        matches = [adapter for adapter in adapters if pci_address(adapter.get("pci_bus", "")) == bus]
+    else:
+        needle = lane.match.strip().casefold()
+        matches = [adapter for adapter in adapters if needle and needle in adapter["name"].casefold()]
+    if len(matches) > 1:
+        raise RuntimeError(f"Multiple adapters match lane {lane.key}. Configure its unique pci_bus.")
+    return next(iter(matches), None)
+
+
+def hip_pci_addresses(config: AppConfig) -> dict[str, str]:
+    directory = runtime_dir(config, "rocm")
+    vendor = vendor_bin(config, "rocm")
+    args = [sys.executable, str(Path(__file__).with_name("hostos") / "hip_pci.py"), str(directory)]
+    if vendor:
+        args.append(str(vendor))
+    try:
+        probe = subprocess.run(args, capture_output=True, text=True, timeout=30, cwd=str(directory),
+                               env=backend_env(config, "rocm"), **get_host().control.spawn_kwargs())
+        return {f"ROCm{ordinal}": pci_address(bus) for ordinal, bus in json.loads(probe.stdout).items()}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
 
 
 def lane_free_vram_gb(config: AppConfig, lanes: list[LaneConfig]) -> dict[str, float]:
@@ -256,6 +291,8 @@ def lane_free_vram_gb(config: AppConfig, lanes: list[LaneConfig]) -> dict[str, f
     adapters = get_host().gpu.adapter_memory()
     if adapters:
         return free_from_adapters(lanes, adapters)
+    if sys.platform == "win32":
+        return {}  # HIP's process-local figure is not a safe substitute for Windows counters.
     free = free_from_sysfs(lanes)
     missing = [lane for lane in lanes if lane.key not in free]
     if missing:  # a card the kernel files do not describe: ask llama-server for just those
@@ -284,11 +321,15 @@ def free_from_sysfs(lanes: list[LaneConfig], sysfs_root: str = "/sys") -> dict[s
 
 def free_from_adapters(lanes: list[LaneConfig], adapters: list[dict[str, Any]]) -> dict[str, float]:
     free: dict[str, float] = {}
+    used_adapters = set()
     for lane in lanes:
-        for adapter in adapters:
-            if lane.match.lower() in adapter["name"].lower():
-                free[lane.key] = max(0.0, adapter["total_gb"] - adapter["used_gb"])
-                break
+        adapter = match_adapter(lane, adapters)
+        if adapter is not None:
+            identity = adapter.get("luid") or adapter.get("pci_bus") or adapter["name"]
+            if identity in used_adapters:
+                raise RuntimeError("Two lanes match the same Windows GPU adapter.")
+            used_adapters.add(identity)
+            free[lane.key] = max(0.0, adapter["total_gb"] - adapter["used_gb"])
     return free
 
 
@@ -298,24 +339,43 @@ def free_from_device_listing(config: AppConfig, lanes: list[LaneConfig]) -> dict
     for lane in lanes:
         if lane.backend not in listings:
             listings[lane.backend] = list_devices(config, lane.backend)
-        for _device_id, description in listings[lane.backend]:
-            if lane.match.lower() in description.lower():
-                match = DEVICE_MEMORY_RE.search(description)
-                if match:
-                    free[lane.key] = int(match.group(2)) / 1024
-                break
+        devices = listings[lane.backend]
+        try:
+            device, _ = resolve_device_identity(config, lane, devices)
+        except (RuntimeError, SystemExit):
+            continue
+        match = DEVICE_MEMORY_RE.search(dict(devices)[device])
+        if match:
+            free[lane.key] = int(match.group(2)) / 1024
     return free
 
 
 def resolve_device(config: AppConfig, lane: LaneConfig) -> str:
-    devices = list_devices(config, lane.backend)
-    for device_id, description in devices:
-        if lane.match.lower() in description.lower():
-            return device_id
+    return resolve_device_identity(config, lane)[0]
+
+
+def resolve_device_identity(config: AppConfig, lane: LaneConfig,
+                            devices: list[tuple[str, str]] | None = None, *,
+                            require_pci: bool = False) -> tuple[str, str]:
+    if devices is None:
+        devices = list_devices(config, lane.backend)
+    addresses = {device: pci_address(description) for device, description in devices}
+    bus = pci_address(lane.pci_bus)
+    if (bus or require_pci) and lane.backend == "rocm" and not all(addresses.values()):
+        hip = hip_pci_addresses(config)
+        addresses = {device: address or hip.get(device, "") for device, address in addresses.items()}
+    if bus:
+        matches = [device for device, address in addresses.items() if address == bus]
+    else:
+        needle = lane.match.strip().casefold()
+        matches = [device for device, description in devices if needle and needle in description.casefold()]
+    if len(matches) == 1 and (not require_pci or addresses[matches[0]]):
+        return matches[0], addresses[matches[0]]
+    if len(matches) > 1:
+        raise RuntimeError(f"Lane {lane.key} matches multiple {lane.backend} GPUs. Configure its unique pci_bus.")
     listing = "\n".join(f"  {device_id}: {description}" for device_id, description in devices) or "  (none)"
-    raise SystemExit(
-        f"Could not find lane match '{lane.match}' in backend '{lane.backend}' devices:\n{listing}"
-    )
+    raise SystemExit(f"Could not verify device for lane {lane.key} ({bus or lane.match}) "
+                     f"in backend '{lane.backend}':\n{listing}")
 
 
 def models_root(config: AppConfig) -> Path:

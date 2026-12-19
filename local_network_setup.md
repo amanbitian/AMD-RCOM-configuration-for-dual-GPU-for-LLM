@@ -33,16 +33,25 @@ Only the Dual GPU Studio web port needs to be reachable from the client. The und
 From the project directory on Windows, run:
 
 ```powershell
-python .\app.py --config .\example.dual_gpu.toml --lan
+$env:DGPU_LAN_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(32))"
+python .\app.py --config .\example.dual_gpu.toml --lan --lan-allow 192.168.1.0/24
 ```
 
 On Ubuntu, use the edited native llama.cpp config:
 
 ```bash
-python3 app.py --config ./dual_gpu.toml --lan --port 8090 --no-browser
+export DGPU_LAN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python3 app.py --config ./dual_gpu.toml --lan --lan-allow 192.168.1.0/24 --no-browser
 ```
 
-The terminal prints the local address and one or more detected local-network addresses. Open a displayed **Local network** URL on the client.
+Use your client's subnet in place of `192.168.1.0/24`, or use a single client address with
+`/32`. The terminal prints the local address and detected local-network addresses. Open a
+**Local network** URL and sign in as `dgpu` with the token as the password. API clients can
+use `Authorization: Bearer <token>`. Clients that use the Bearer field for a project label can
+send the gateway token in `X-DGPU-Gateway-Token`.
+
+Keep the firewall rule scoped to the allowed clients. Direct LAN HTTP sends the credential in
+cleartext. Use a trusted network or a TLS reverse proxy for transport protection.
 
 The equivalent explicit command is:
 
@@ -50,6 +59,7 @@ The equivalent explicit command is:
 python .\app.py `
   --config .\example.dual_gpu.toml `
   --lan `
+  --lan-allow 192.168.1.0/24 `
   --port 8090 `
   --no-browser
 ```
@@ -57,7 +67,7 @@ python .\app.py `
 What these options mean:
 
 - `--lan` makes the web application listen on all host network interfaces (equivalent to
-  `--host 0.0.0.0`).
+  `--host 0.0.0.0`). The token and client allowlist are required for this bind.
 - `--port 8090` exposes the web application on TCP port 8090.
 - `--no-browser` prevents the host from opening a local browser automatically.
 - `--config` selects the GPU, model, and runtime configuration.
@@ -67,9 +77,8 @@ Keep this terminal open. Press `Ctrl+C` when you want to stop the application an
 If the service was started in the background with `py launch_service.py`, there is no terminal to close. Use
 the dashboard's **Service** page from the client: **Restart service** or **Stop service**, **Unload** for each GPU,
 and the settings. Starting it again after **Stop service** requires access to the GPU host
-(`py launch_service.py --host 0.0.0.0` on Windows or
-`python3 launch_service.py --config ./dual_gpu.toml --host 0.0.0.0` on Ubuntu).
-Anyone who can open the UI can use these controls; see the security notes in
+using `launch_service.py --start --lan --lan-allow <subnet>` with the token set in its environment.
+Authenticated LAN clients can use these controls. See the security notes in
 [app_overview.md](app_overview.md#12-security-posture).
 
 Passing `--host 127.0.0.1` intentionally disables LAN access; another device cannot connect while the
@@ -301,12 +310,13 @@ dual-gpu --config ./dual_gpu.toml inspect
 
 ## Recommended launch command
 
-For normal trusted-LAN use:
+Set `DGPU_LAN_TOKEN` in the launcher's environment before starting the gateway.
 
 ```powershell
 python .\app.py `
   --config .\example.dual_gpu.toml `
-  --host 0.0.0.0 `
+  --lan `
+  --lan-allow 192.168.1.0/24 `
   --port 8090 `
   --data-dir .\chat_runs `
   --no-browser
@@ -321,5 +331,5 @@ http://<host-ip-address>:8090
 The Ubuntu equivalent is:
 
 ```bash
-python3 app.py --config ./dual_gpu.toml --host 0.0.0.0 --port 8090 --data-dir ./chat_runs --no-browser
+python3 app.py --config ./dual_gpu.toml --lan --lan-allow 192.168.1.0/24 --port 8090 --data-dir ./chat_runs --no-browser
 ```

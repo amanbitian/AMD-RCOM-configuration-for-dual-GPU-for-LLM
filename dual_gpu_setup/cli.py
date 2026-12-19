@@ -6,7 +6,8 @@ from collections import defaultdict
 
 from dual_gpu_setup.config import AppConfig, load_config
 from dual_gpu_setup.lmstudio import list_devices, multi_gpu_config, resolve_device, runtime_dir, runtime_info
-from dual_gpu_setup.orchestrator import DualGPUOrchestrator, prepare_models
+from dual_gpu_setup.orchestrator import DualGPUOrchestrator, ctx_for, prepare_models
+from dual_gpu_setup.split import plan_split
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -67,8 +68,14 @@ def _plan(args: argparse.Namespace) -> int:
     if multi_gpu:
         print("\nMulti GPU models:")
         for model in sorted(multi_gpu, key=lambda item: item.size_gb, reverse=True):
-            extra = f" tensor_split={model.source.tensor_split}" if model.source.tensor_split else ""
-            print(f"  {model.name:<35} {model.size_gb:>6.2f} GB{extra}")
+            context = model.source.ctx_size or ctx_for(config, model.gpu_size_gb, sum(lane.vram_gb for lane in lanes))
+            try:
+                placement = plan_split(config, lanes, model.source, model.path, context)
+                budgets = ", ".join(f"{key}: {need:.2f} GB" for key, need in placement.required.items())
+                status = f"tensor_split={placement.argument} ({budgets})"
+            except ValueError as exc:
+                status = f"SKIP: {exc}"
+            print(f"  {model.name:<35} {model.size_gb:>6.2f} GB  -> {status}")
     return 0
 
 

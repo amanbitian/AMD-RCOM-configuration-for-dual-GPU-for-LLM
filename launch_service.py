@@ -41,12 +41,13 @@ from urllib import request as urlrequest
 
 from dual_gpu_setup.datasafe import configured_data_dir
 from dual_gpu_setup.host_info import default_config_name, detached_process_kwargs, os_info, os_log_line
+from dual_gpu_setup.lan_access import LanAccess, gateway_request
 
 
 def _probe(base_url: str, timeout: float = 2.0) -> dict | None:
     """Return this service's health payload, with a legacy status fallback."""
     try:
-        with urlrequest.urlopen(f"{base_url}/api/health", timeout=timeout) as response:
+        with urlrequest.urlopen(gateway_request(f"{base_url}/api/health"), timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
         if (
             isinstance(payload, dict)
@@ -60,7 +61,7 @@ def _probe(base_url: str, timeout: float = 2.0) -> dict | None:
         pass
     # Older Dual GPU Studio releases predate /api/health. Keep status probing for a rolling update.
     try:
-        with urlrequest.urlopen(f"{base_url}/api/status", timeout=timeout) as response:
+        with urlrequest.urlopen(gateway_request(f"{base_url}/api/status"), timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (urlerror.URLError, TimeoutError, OSError, ValueError):
         return None
@@ -99,6 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start app.py with trusted-LAN access (equivalent to --host 0.0.0.0).",
     )
     parser.add_argument("--port", type=int, default=8090, help="Port app.py should bind to if started.")
+    parser.add_argument("--lan-allow", action="append", default=[], metavar="CIDR",
+                        help="Client subnet permitted in authenticated LAN mode. Repeatable.")
     parser.add_argument(
         "--cors-origin",
         action="append",
@@ -165,6 +168,11 @@ def main() -> int:
             "error": "Service is not running. Pass --start to start it explicitly.",
         }, indent=2))
         return 2
+    try:
+        LanAccess(args.host, args.lan_allow)
+    except ValueError as exc:
+        print(json.dumps({"started": False, "error": str(exc)}))
+        return 2
 
     app_path = Path(__file__).with_name("app.py")
     data_dir = args.data_dir or configured_data_dir(args.config) or "./chat_runs"
@@ -178,6 +186,8 @@ def main() -> int:
     ]
     for origin in args.cors_origin:
         command.extend(["--cors-origin", origin])
+    for network in args.lan_allow:
+        command.extend(["--lan-allow", network])
     command.append("--no-browser")  # this launcher opens the tab itself, once the service is healthy
 
     log_dir = Path(data_dir).expanduser()

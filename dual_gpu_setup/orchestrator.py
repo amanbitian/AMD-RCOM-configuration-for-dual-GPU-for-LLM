@@ -452,17 +452,17 @@ class DualGPUOrchestrator:
     def _run_multi_gpu_model(self, model: PreparedModel, lanes: list[LaneConfig], run_dir: Path, summary: dict) -> None:
         ctx = model.source.ctx_size or ctx_for(self.config, model.gpu_size_gb, sum(lane.vram_gb for lane in lanes))
         print(f"[multi] loading {model.name} across {', '.join(lane.key for lane in lanes)} (ctx={ctx})")
-        process = LlamaServerProcess.for_multi_gpu(
-            config=self.config,
-            lanes=lanes,
-            model=model.source,
-            model_path=model.path,
-            ctx_size=ctx,
-            run_dir=run_dir,
-        )
         try:
+            process = LlamaServerProcess.for_multi_gpu(
+                config=self.config,
+                lanes=lanes,
+                model=model.source,
+                model_path=model.path,
+                ctx_size=ctx,
+                run_dir=run_dir,
+            )
             process.start()
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
             print(f"[multi] failed to load {model.name}: {exc}")
             with self.summary_lock:
                 summary["failed_loads"].append({"model": model.name, "lane": "multi", "error": str(exc)})
@@ -481,6 +481,7 @@ class DualGPUOrchestrator:
             "ctx_actual": effective_ctx,
             "size_gb": model.size_gb,
             "runtime": process.runtime().public(),
+            "split_canary": getattr(process, "split_canary_result", None),
             "vram": {
                 "dedicated_gb": round(placement[0], 2) if placement else None,
                 "shared_gb": round(placement[1], 2) if placement else None,

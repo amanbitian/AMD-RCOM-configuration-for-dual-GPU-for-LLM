@@ -169,27 +169,20 @@ def assign_lanes(gpus: list[GpuDevice], lanes: Iterable[Any]) -> None:
                 claim(gpu, lane)
                 unassigned.remove(gpu)
                 break
-    for gpu in list(unassigned):
+    def match_unique(predicate) -> None:
+        matches = {lane.key: [gpu for gpu in unassigned if predicate(lane, gpu)] for lane in lanes
+                   if lane.key not in claimed and not getattr(lane, "pci_bus", "")}
         for lane in lanes:
-            if lane.key in claimed or getattr(lane, "pci_bus", ""):
-                continue
-            needle = (lane.match or "").lower()
-            if needle and needle in gpu.name.lower():
-                claim(gpu, lane)
-                unassigned.remove(gpu)
-                break
-    for gpu in list(unassigned):
-        if not gpu.vram_total_bytes:
-            continue
-        gpu_gb = gpu.vram_total_bytes / 1024**3
-        matches = [
-            lane for lane in lanes
-            if lane.key not in claimed and not getattr(lane, "pci_bus", "")
-            and abs(lane.vram_gb - gpu_gb) <= max(1.5, 0.12 * lane.vram_gb)
-        ]
-        if len(matches) == 1:
-            claim(gpu, matches[0])
-            unassigned.remove(gpu)
+            candidates = matches.get(lane.key, [])
+            if len(candidates) == 1:
+                gpu = candidates[0]
+                if sum(gpu in choices for choices in matches.values()) == 1:
+                    claim(gpu, lane)
+                    unassigned.remove(gpu)
+
+    match_unique(lambda lane, gpu: bool(lane.match and lane.match.casefold() in gpu.name.casefold()))
+    match_unique(lambda lane, gpu: bool(gpu.vram_total_bytes and
+                 abs(lane.vram_gb - gpu.vram_total_bytes / 1024**3) <= max(1.5, 0.12 * lane.vram_gb)))
 
 
 def torch_pci_address(device: dict[str, Any]) -> str | None:

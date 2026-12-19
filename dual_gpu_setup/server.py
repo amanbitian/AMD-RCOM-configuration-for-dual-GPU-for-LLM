@@ -7,11 +7,12 @@ import time
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
 from dual_gpu_setup.config import AppConfig, LaneConfig, ModelConfig
+from dual_gpu_setup.canary import run_split_canary
 from dual_gpu_setup.gguf import GGUFParseError, fingerprint, has_embedded_mtp, is_qwen4, model_file_error, model_shards, qwen4_ple_bytes
 from dual_gpu_setup.hostos import get_host
 from dual_gpu_setup.host_info import os_log_line
@@ -20,12 +21,16 @@ from dual_gpu_setup.lmstudio import (
     backend_env,
     model_runtime_config,
     model_bytes,
-    resolve_device,
+    list_devices,
+    resolve_device_identity,
     resolve_model_path,
     runtime_dir,
     runtime_info,
     server_binary,
 )
+
+if TYPE_CHECKING:
+    from dual_gpu_setup.split import SplitPlacement
 
 # Flags llama.cpp renamed upstream. A configured `extra_args` value is rewritten only when the
 # running build lacks the old spelling and has the new one, so either build accepts the same config.
@@ -200,6 +205,10 @@ class LlamaServerProcess:
     _log_handle: object | None = None
     _runtime: RuntimeInfo | None = None
     benchmark_settings: dict[str, Any] | None = None
+    split_placement: SplitPlacement | None = None
+    lane_pci: dict[str, str] | None = None
+    split_canary_result: dict[str, Any] | None = None
+    physical_device: str = ""
 
     @property
     def base_url(self) -> str:
@@ -221,8 +230,17 @@ class LlamaServerProcess:
         ctx_size: int,
         run_dir: Path,
     ) -> "LlamaServerProcess":
+        if model.brilliance_root:
+            from dual_gpu_setup.brilliance import BrillianceProcess
+
+            return BrillianceProcess.for_single_lane(config, lane, model, model_path, ctx_size, run_dir)
+        overrides = {"--device", "-dev", "--device-draft", "--spec-draft-device"}
+        if any(arg.partition("=")[0] in overrides for arg in [*lane.extra_args, *model.extra_args]):
+            raise ValueError("Set device placement through the lane's PCI address or unique match.")
         config = model_runtime_config(config, lane.backend, model_path)
-        device = resolve_device(config, lane)
+        mixed_backends = len({item.backend for item in config.lanes}) > 1
+        ordinal, bus = resolve_device_identity(config, lane, require_pci=mixed_backends)
+        device = ordinal
         device, extra_env = isolated_device(config, lane.backend, device)
         return cls(
             config=config,
@@ -236,6 +254,8 @@ class LlamaServerProcess:
             lane_extra_args=list(lane.extra_args),
             extra_env=extra_env,
             run_dir=run_dir,
+            lane_pci={lane.key: bus} if bus else None,
+            physical_device=ordinal,
         )
 
     @classmethod
@@ -248,16 +268,21 @@ class LlamaServerProcess:
         ctx_size: int,
         run_dir: Path,
     ) -> "LlamaServerProcess":
-        ordered = sorted(lanes, key=lambda item: item.vram_gb, reverse=True)
+        from dual_gpu_setup.split import plan_split
+
+        if model.gpu_layers is None:
+            model = replace(model, gpu_layers=config.policy.gpu_layers)
+        placement = plan_split(config, lanes, model, model_path, ctx_size)
+        ordered = placement.lanes
         backend = ordered[0].backend
-        mismatched = [lane.key for lane in ordered if lane.backend != backend]
-        if mismatched:
-            raise RuntimeError(
-                "Multi-GPU models require the same backend on every lane. "
-                f"Expected '{backend}', found mismatches on: {', '.join(mismatched)}"
-            )
         config = model_runtime_config(config, backend, model_path, multi=True)
-        device = ",".join(resolve_device(config, lane) for lane in ordered)
+        devices = list_devices(config, backend)
+        identities = [resolve_device_identity(config, lane, devices, require_pci=True) for lane in ordered]
+        if len({device for device, _ in identities}) != len(ordered) or len({bus for _, bus in identities}) != len(ordered):
+            raise RuntimeError("Both split lanes resolve to the same physical GPU.")
+        device = ",".join(device for device, _ in identities)
+        placement = replace(placement, lanes=tuple(replace(lane, pci_bus=bus)
+                                                   for lane, (_, bus) in zip(ordered, identities)))
         return cls(
             config=config,
             backend=backend,
@@ -267,9 +292,11 @@ class LlamaServerProcess:
             model_path=model_path,
             ctx_size=ctx_size,
             host=model.host or ordered[0].host or config.project.host,
-            tensor_split=model.tensor_split,
+            tensor_split=placement.argument,
             lane_extra_args=[],
             run_dir=run_dir,
+            split_placement=placement,
+            lane_pci={lane.key: bus for lane, (_, bus) in zip(ordered, identities)},
         )
 
     @staticmethod
@@ -355,7 +382,19 @@ class LlamaServerProcess:
             args.extend(["--threads", str(self.model.threads), "--threads-batch", str(self.model.threads)])
         args.extend(self._draft_args(policy))
         extra = compat_args(runtime, [*(self.lane_extra_args or []), *self.model.extra_args])
-        if is_qwen4(self.model_path) and "," in self.device and not {"--split-mode", "-sm"} & set(extra):
+        if self.split_placement:
+            filtered = []
+            extra_iter = iter(extra)
+            for argument in extra_iter:
+                flag, equals, _ = argument.partition("=")
+                if flag in {"--split-mode", "-sm", "--tensor-split", "-ts"}:
+                    if not equals:
+                        next(extra_iter, None)
+                else:
+                    filtered.append(argument)
+            extra = filtered
+            args.extend(["--split-mode", "layer"])
+        elif is_qwen4(self.model_path) and "," in self.device and not {"--split-mode", "-sm"} & set(extra):
             args.extend(["--split-mode", "layer"])
         if runtime.supports("--fit") and not {"--fit", "-fit"} & set(extra):
             # Newer builds re-size any setting left unset to fit free memory. This repo sizes
@@ -425,7 +464,14 @@ class LlamaServerProcess:
         return args
 
     def start(self) -> None:
+        if "," in self.device and self.split_placement is None:
+            raise RuntimeError("Multi-GPU startup requires a validated split placement.")
+        self.split_canary_result = None
         validate_model_files(self.config, self.model, self.model_path)
+        if self.split_placement:
+            from dual_gpu_setup.split import split_free_vram
+
+            split_free_vram(self.config, self.split_placement, wait_seconds=20)
         if self.config.policy.kill_busy_ports:
             self.kill_orphan_on_port(self.port)
         elif not _port_is_free(self.port):
@@ -441,22 +487,41 @@ class LlamaServerProcess:
         self._log_handle.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} :: {' '.join(args)} ===\n")
         self._log_handle.write(f"host_os={os_log_line()}\n")
         self._log_handle.flush()
-        self.proc = subprocess.Popen(
-            args,
-            stdout=self._log_handle,
-            stderr=subprocess.STDOUT,
-            env={**backend_env(self.config, self.backend), **(self.extra_env or {})},
-            cwd=str(runtime_dir(self.config, self.backend)),
-            **get_host().control.spawn_kwargs(),
-        )
+        try:
+            self.proc = self._spawn(args)
+        except BaseException:
+            self._log_handle.close()
+            raise
         if LlamaServerProcess.registry is not None:
             try:
                 LlamaServerProcess.registry.record(self.proc.pid, self.port, self.model.name)
             except Exception:  # noqa: BLE001 - bookkeeping must not stop a load
                 pass
 
-        deadline = time.time() + self.config.project.start_timeout_seconds
-        while time.time() < deadline:
+        try:
+            self._wait_ready()
+            self._verify_placement()
+            if self.split_placement:
+                reference = Path(self.model.split_canary_reference) if self.model.split_canary_reference else None
+                self.split_canary_result = run_split_canary(self.base_url, self.model.name, reference=reference)
+                self.split_canary_result["runtime"] = self.runtime().public()
+                if not self.split_canary_result["ok"]:
+                    raise RuntimeError(f"{self.model.name} failed the split correctness canary "
+                                       f"({self.split_canary_result['detail']}).")
+        except BaseException:
+            self.stop()
+            raise
+
+    def _spawn(self, args: list[str]) -> subprocess.Popen:
+        return subprocess.Popen(
+            args, stdout=self._log_handle, stderr=subprocess.STDOUT,
+            env={**backend_env(self.config, self.backend), **(self.extra_env or {})},
+            cwd=str(runtime_dir(self.config, self.backend)), **get_host().control.spawn_kwargs(),
+        )
+
+    def _wait_ready(self) -> None:
+        deadline = time.monotonic() + self.config.project.start_timeout_seconds
+        while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 tail = self._log_tail()
                 raise RuntimeError(
@@ -466,12 +531,10 @@ class LlamaServerProcess:
             try:
                 payload = _get_json(f"{self.base_url}/health", timeout=3)
                 if payload.get("status") == "ok":
-                    self._verify_placement()
                     return
             except (urlerror.URLError, TimeoutError, ValueError, OSError):
                 pass
             time.sleep(self.config.policy.health_poll_seconds)
-        self.stop()
         raise RuntimeError(f"llama-server did not become healthy within {self.config.project.start_timeout_seconds}s: {self.log_path}")
 
     def _log_tail(self, lines: int = 2) -> str:
@@ -485,14 +548,26 @@ class LlamaServerProcess:
         return " | ".join(output[-lines:])[-400:]
 
     def _verify_placement(self) -> None:
-        """Fail the start (and stop the server) unless the weights are resident on the target GPU."""
+        """Fail startup unless the expected weights are resident on the target GPUs."""
+        if self.split_placement:
+            resident = self.resident_by_lane()
+            buffers = self._split_buffers()
+            for lane, device in zip(self.split_placement.lanes, self.device.split(",")):
+                expected = self.split_placement.weights[lane.key]
+                # Placement exceptions of up to a whole layer are possible in runtime splits.
+                minimum = max(expected * 0.75, expected - 0.75, buffers.get(device, 0.0) - 0.25)
+                actual = resident.get(lane.key, 0.0)
+                if actual <= 0 or actual < minimum:
+                    raise RuntimeError(f"Split placement could not be verified on {lane.key}: "
+                                       f"{actual:.2f} GB resident, expected about {expected:.2f} GB.")
+            return
         policy_layers = self.model.gpu_layers if self.model.gpu_layers is not None else self.config.policy.gpu_layers
         if policy_layers <= 0:
             return
         try:
-            metrics = get_host().gpu.process_metrics([self.proc.pid]).get(self.proc.pid, {})
+            metrics = ({"dedicated_gb": sum(self.resident_by_lane().values())} if self.lane_pci
+                       else get_host().gpu.process_metrics([self.proc.pid]).get(self.proc.pid, {}))
         except Exception as exc:  # fail closed: an unverifiable placement is not a ready lane
-            self.stop()
             raise RuntimeError(f"placement check could not read GPU memory for {self.model.name}: {exc}") from exc
         expected_bytes = self.model_path.stat().st_size
         if is_qwen4(self.model_path):
@@ -500,8 +575,32 @@ class LlamaServerProcess:
         expected_bytes = max(0, expected_bytes - int(self.model.offload_gb * 1024**3))  # in system RAM on purpose
         error = placement_error(float(metrics.get("dedicated_gb", 0.0)), expected_bytes, self.device)
         if error:
-            self.stop()
             raise RuntimeError(f"{self.model.name}: {error}: {self.log_path}")
+
+    def _split_buffers(self) -> dict[str, float]:
+        if self.log_path is None:
+            return {}
+        try:
+            lines = self.log_path.read_text(encoding="utf-8", errors="replace").rsplit("\n=== ", 1)[-1].splitlines()
+        except OSError:
+            return {}
+        buffers: dict[str, float] = {}
+        for line in lines:
+            match = re.search(r"\b((?:ROCm|Vulkan)\d+)\s+(?:model|KV) buffer size\s*=\s*([\d.]+) MiB", line)
+            if match:
+                device, size = match.groups()
+                buffers[device] = buffers.get(device, 0.0) + float(size) / 1024
+        return buffers
+
+    def resident_by_lane(self) -> dict[str, float]:
+        if not self.lane_pci or self.proc is None or self.proc.poll() is not None:
+            return {}
+        gpu = get_host().gpu
+        usage = gpu.process_adapter_memory([self.pid]).get(self.pid, {})
+        adapters = gpu.adapter_memory()
+        keys = {adapter.get("pci_bus"): adapter["luid"] for adapter in adapters}
+        return {lane: usage[keys.get(bus, bus)] for lane, bus in self.lane_pci.items()
+                if keys.get(bus, bus) in usage}
 
     def actual_ctx(self) -> int:
         try:

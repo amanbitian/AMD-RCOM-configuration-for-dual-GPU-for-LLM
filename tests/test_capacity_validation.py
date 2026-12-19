@@ -152,6 +152,22 @@ def test_single_large_model_mode_is_now_validated(tmp_path: Path, gguf_writer):
         manager.shutdown()
 
 
+def test_split_can_fit_in_total_but_overfill_the_smaller_card(tmp_path, gguf_writer):
+    model_path = gguf_writer("dense.gguf", _DENSE_ARCH)
+    manager = make_manager(_write_config(tmp_path, model_path, 38.0), tmp_path)
+    manager.config.lanes[0].vram_gb = 32
+    manager.config.lanes[1].vram_gb = 16
+    manager.config.policy.vram_admission = False
+    profile = {"model": {"model": "test-model", "context_window": 4096, "tensor_split": "1,1"}}
+    try:
+        with pytest.raises(app.AppError, match="otherlane.*14.40 GB"):
+            manager._validate_profile("single_large_model", profile)
+        profile["model"]["tensor_split"] = "2,1"
+        assert manager._validate_profile("single_large_model", profile)[0]["multi"]
+    finally:
+        manager.shutdown()
+
+
 def test_capacity_check_counts_draft_model_weights(tmp_path: Path, gguf_writer, monkeypatch):
     """Speculative decoding loads a draft model on the same lane; the fit check must count it,
     or a deploy that OOMs would be approved (the auto-sizer already reserves it)."""

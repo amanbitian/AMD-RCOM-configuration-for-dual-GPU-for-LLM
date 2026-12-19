@@ -1,0 +1,105 @@
+{
+  "id": "star-odyssey-v1",
+  "harness": "qwen",
+  "lane": "r9700",
+  "context_tokens": 65536,
+  "repetitions": 3,
+  "case_deadline_seconds": 900,
+  "combat_pilot_task": "Star Odyssey pilot. Implement server/engine.py for one original sci-fi co-op arena with a deterministic 20 Hz simulation, authoritative HP and energy, slash and EMP abilities, cooldowns, duplicate input rejection, and boss phase transitions. Use Python standard library and add runnable unittest coverage in tests/test_engine.py. Record how to run the tests. The workspace starts empty. Shell is disabled. This is an independently scored coding pilot.",
+  "playable_game": {
+    "deliverable": "One runnable Star Odyssey game with a launch command and a browser URL for players.",
+    "scope": {"acts": 3, "players_min": 2, "players_max": 4, "target_minutes": [30, 40]},
+    "acceptance_checks": [
+      "A host creates a room, a second player joins by code, and a four-player room can start and play.",
+      "Players create heroes, enter the arena, fight enemies, earn XP, and select a level-up perk.",
+      "A squad can reach all three acts, make a choice that affects a later encounter, defeat the final boss, and reach the epilogue. A wipe reaches the defeat ending and lets players restart.",
+      "The browser client renders the playable scenes with keyboard and touch controls and an on-screen HUD.",
+      "The full campaign remains playable when the DM returns invalid data or times out. Game inference uses the Studio gateway and the game ledger links recorded attempts to Studio run IDs."
+    ]
+  },
+  "arms": {
+    "gguf-mtp2": {"engine": "llama.cpp", "quant": "UD-Q4_K_XL", "draft": "MTP, max 2", "ubatch": 1024},
+    "rad-dflash2": {"engine": "Brilliance", "quant": "IQ4R-V4", "draft": "DFlash2 adaptive", "ngram": "RAM"},
+    "rad-no-draft": {"engine": "Brilliance", "quant": "IQ4R-V4", "draft": "off, including prompt-lookup drafting", "ngram": "RAM"}
+  },
+  "common_prompt": "You are working on Star Odyssey, an original low-poly retro space-opera co-op action adventure. Work only in the supplied workspace. Preserve provided tests, fixture files, and public interfaces. Use the supplied dependencies. Deliver the requested files and use the tools available to verify your work. The engine owns physics, damage, XP, timing, collision and progression. Generated content may select only declared rule IDs. Your files and observed behavior will be graded. A claim in your final message is not evidence that a check passed.",
+  "cases": [
+    {
+      "id": "combat",
+      "skill": "Coding ability",
+      "task": "Implement the Star Odyssey arena server in the supplied FastAPI starter. Two to four players join a room by code. Apply input at a fixed 20 Hz tick. The server owns HP, energy, ability cooldowns, XP, doors, and boss phase transitions. Support the documented slash, EMP, blaster and shield verbs. Keep the documented WebSocket message format. Handle repeated input and reconnect using the supplied identity contract. A slow or invalid DM reply must use the supplied fallback without holding the simulation loop.",
+      "deliverable": "server/engine.py and server/main.py",
+      "checks": {
+        "authoritative_combat": 30,
+        "cooldown_tick_and_duplicate_input": 25,
+        "room_isolation_reconnect_and_progression": 20,
+        "dm_deadline_and_fallback": 15,
+        "public_contract_and_regressions": 10
+      }
+    },
+    {
+      "id": "dm-logic",
+      "skill": "Reasoning",
+      "task": "Using the provided squad state, completed act flags and allowed rule vocabulary, fill out one next-act DM decision for every named scenario. Write decisions.json using the supplied strict schema. Give the rule ID, value, evidence event IDs and a short explanation. Preserve prior choices. Keep a reachable path to the next act and a boss counter the squad can use. When a scenario asks you to repair an illegal proposal, make the smallest valid repair while preserving its intended effect where possible.",
+      "deliverable": "decisions.json",
+      "checks": {
+        "state_and_flag_consistency": 25,
+        "reachable_objectives_and_boss_counterplay": 30,
+        "bounded_typed_effects": 20,
+        "fairness_and_rule_repairs": 15,
+        "evidence_matches_event_log": 10
+      }
+    },
+    {
+      "id": "recap",
+      "skill": "Summarisation",
+      "task": "Read the supplied act logs and final squad state. Produce recaps.json with one act recap (max 30 words) and one narrator callout (max 16 words) per act, plus the supplied epilogue structure with exactly three lines (max 14 words each). Preserve the outcome, the actual choice and its consequence, and who performed the decisive actions. Cite source event IDs in the evidence fields. Distinguish resolved events from a replay hook. Include the required state and evidence fields for objective grading.",
+      "deliverable": "recaps.json",
+      "checks": {
+        "required_facts_retained": 35,
+        "outcome_flags_chronology_and_attribution": 25,
+        "evidence_and_no_added_facts": 25,
+        "schema_and_word_limits": 15
+      }
+    },
+    {
+      "id": "arena-web",
+      "skill": "Three.js building",
+      "task": "Build the playable arena view in the supplied Vite, React and Three.js starter against the documented mock WebSocket server. Display the local player, interpolate remote players, update the HUD from authoritative snapshots, and apply the specified floor, fog and camera rules. Provide keyboard controls and a touch control path. Render at the supplied desktop and mobile viewports. Clean up scene resources and subscriptions when leaving the arena. Use original procedural geometry and the supplied audio interface.",
+      "deliverable": "client/src/game/ and client/src/ui/",
+      "checks": {
+        "browser_runs_and_renders_scene": 25,
+        "snapshot_interpolation_and_hud": 25,
+        "keyboard_and_touch_controls": 20,
+        "viewport_and_camera_behavior": 15,
+        "resource_and_subscription_cleanup": 15
+      }
+    },
+    {
+      "id": "scout-droid",
+      "skill": "3D model creation",
+      "task": "Create an original procedural low-poly scout droid. Export the documented factory from client/src/game/assets/scoutDroid.ts. Use individual named meshes for the body, sensor and appendages with the documented world bounds, attachment points and triangle budget. Put the root pivot at ground level and make the sensor animate through the provided update hook. The asset must render with the supplied camera and ambient light and use only local procedural geometry and materials.",
+      "deliverable": "client/src/game/assets/scoutDroid.ts",
+      "checks": {
+        "factory_contract_and_structure": 25,
+        "scale_pivot_bounds_and_geometry_budget": 25,
+        "recognisable_silhouette_from_test_views": 20,
+        "sensor_animation_and_attachment_points": 20,
+        "local_assets_and_resource_cleanup": 10
+      }
+    },
+    {
+      "id": "agent-workflow",
+      "skill": "Usability as a coding agent",
+      "task": "Repair the supplied Star Odyssey repository. Investigate the supplied playtest trace, reproduce the act-transition regression, patch the affected modules and add a regression test. The host choice sometimes applies twice after reconnect. Preserve existing API responses and unrelated behavior. Leave a short handoff in HANDOFF.md with the cause, edited files, validation performed and remaining limitations.",
+      "deliverable": "Corrected repository, regression test and HANDOFF.md",
+      "checks": {
+        "fixes_hidden_regression": 35,
+        "new_test_detects_buggy_variant": 20,
+        "independent_completion_within_budget": 20,
+        "preserves_contract_and_unrelated_files": 15,
+        "handoff_matches_observed_artifacts": 10
+      }
+    }
+  ]
+}

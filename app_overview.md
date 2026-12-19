@@ -53,7 +53,8 @@ jobs:
   watches and routes to it.
 - **Not a trainer.** It never runs a training loop. It receives metrics from one and protects its GPUs.
 - **Not multi-machine.** One machine, two GPUs ("lanes").
-- **Not multi-user safe.** There is no authentication (see [section 12](#12-security-posture)).
+- **Shared access within a LAN.** Authenticated LAN clients share the same gateway privileges.
+  See [section 12](#12-security-posture).
 - **Not a model host that unloads for you.** A loaded model stays on the GPU until something unloads it
   (see [section 10](#10-rules-for-applications-that-use-the-service)).
 
@@ -640,8 +641,9 @@ Full text and example: [API_CONTRACT.md](API_CONTRACT.md#releasing-the-gpus-when
    and the next request took 10.3 s. The trigger is not identified (it did not happen from idle time alone,
    from listing devices, or from loading another model). The residency guard is the mitigation, and it has
    not yet been seen to trigger live.
-3. **The capacity check ignores CPU-offloaded experts.** `gpt-oss-120b` (59 GB) is refused by `/api/deploy`
-   because its configured `--n-cpu-moe 20` experts are not subtracted from the weights.
+3. **Split placement needs a usable memory estimate.** The planner reserves headroom per card and subtracts
+   CPU-offloaded weights. A split with an unknown GPU KV-cache footprint requires a supported GGUF or an
+   explicitly host-resident cache.
 4. **No cancel for a single answer.** The only way to stop a running answer is to unload the model.
 5. **Free-VRAM readings:** HIP's own free-memory figure is wrong on Windows (it reported an occupied card as
    empty), so the app uses the operating system's accounting instead. Anything else that reads the HIP figure
@@ -650,29 +652,23 @@ Full text and example: [API_CONTRACT.md](API_CONTRACT.md#releasing-the-gpus-when
 7. **Windows GPU sensor ids are inferred, not documented.** Temperatures, power, clocks and fan come from AMD's
    ADL library, whose sensor numbering was identified on the R9700 and 9070 XT by behaviour (edge matched Task
    Manager; junction reacted in about a second; memory reacted over tens of seconds; board power sat at each
-   card's rated draw). A different GPU generation or driver may map differently. Two identical cards cannot be
-   told apart by name, so their VRAM would show as unavailable.
+   card's rated draw). A different GPU generation or driver may map differently. Use PCI addresses to
+   distinguish cards with identical names.
 8. **No parameter places the KV cache in RAM or sets its precision.** A deploy request accepts
    `context_window`, `input_tokens`, `max_output_tokens`, the reasoning fields and `tensor_split`, but nothing
-   about the cache. An operator can add the flags in section 9 to a model's `extra_args`, but the capacity check
-   still counts the cache at 16-bit size in VRAM, so a context that only fits with the cache in RAM or
-   quantized is refused before `llama-server` starts (Qwen3-8B at 262,144 on the R9700: "needs 40.68 GB, safe
-   budget 28.80 GB"; at 131,072 on the 9070 XT: "needs 22.68 GB, budget 14.40 GB"). Not built.
+   about the cache. An operator can add cache flags to a model's `extra_args`. The planner counts configured
+   cache precision and accounts for `--no-kv-offload` in split placement.
 
 ## 12. Security posture
 
-- **There is no authentication.** Anyone who can reach the host and port can call any endpoint, including
-  unload, deploy and (with a JSON content type) restart, stop and settings. The default bind is
-  `127.0.0.1`. Binding to `0.0.0.0` (needed for LAN use, see [local_network_setup.md](local_network_setup.md))
-  exposes full control and recorded data to the network; use network-level access control.
+- The default bind is loopback. A LAN bind requires `DGPU_LAN_TOKEN` and explicit allowed client subnets.
+  Valid LAN credentials give access to model controls and recorded data. See
+  [LAN setup](local_network_setup.md).
 - Browser clients on another origin must be explicitly allowed with `--cors-origin`; native clients do
   not need CORS. `GET /api/health` is the discovery and liveness endpoint for LAN integrations.
-- **Only some endpoints require a JSON content type** (restart, stop, settings, and the two LM Studio
-  POSTs). That forces a CORS preflight, so a web page cannot trigger them with a blind form post. Other
-  state-changing endpoints, including `/api/deploy` and `/api/unload`, accept any content type, so a web
-  page you visit could in principle post to them on a local service. This is a known gap.
-- `llama-server` processes bind to `127.0.0.1` unless a lane or model `host` says otherwise, and run without
-  an API key or web UI protection of their own.
+- Deploy, unload, restart, stop and settings require a JSON content type. Authenticated LAN
+  mutations from other browser origins also require an explicit origin allowlist entry.
+- The gateway starts its `llama-server` processes on loopback.
 - Coding prompts and completions are redacted from the metrics database by default; the separate
   per-model archive is enabled by default and holds full content plus telemetry.
 - Training payloads are scrubbed of personal data before storage.

@@ -29,6 +29,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
+from dual_gpu_setup.lan_access import gateway_request
+
 from .checkpoints import inspect_resume_state, read_manifest, validate_manifest, write_manifest
 from .environment import collect_environment
 
@@ -663,7 +665,7 @@ class TrainingTracker:
     def _post(self, kind: str, payload: dict[str, Any]) -> str:
         """Returns 'ok', 'retry' (server unreachable / 5xx) or 'drop' (rejected, will never succeed)."""
         body = json.dumps(payload, default=str).encode("utf-8")
-        request = urllib.request.Request(self._url(kind), data=body, headers={"Content-Type": "application/json"})
+        request = gateway_request(self._url(kind), data=body, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 if kind == "create":

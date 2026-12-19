@@ -32,7 +32,7 @@ LAN sends requests to the host's gateway; it does not need the model files or GP
 the gateway on the GPU host with:
 
 ```powershell
-py app.py --config .\example.dual_gpu.toml --lan --no-browser
+py app.py --config .\example.dual_gpu.toml --lan --lan-allow 192.168.1.0/24 --no-browser
 ```
 
 `--lan` is shorthand for `--host 0.0.0.0`. The public gateway remains on the configured web port
@@ -44,16 +44,17 @@ entry from `advertised_openai_base_urls`, for example:
 http://192.168.1.50:8090/v1
 ```
 
-The LAN host must be trusted and its firewall should allow TCP `8090` only from the local subnet.
-This service has no built-in authentication or TLS; do not port-forward it to the internet. For a
-browser application hosted on another origin, add one or more explicit origins:
+Set `DGPU_LAN_TOKEN` on the host to a randomly generated secret of at least 32 characters.
+LAN requests, including discovery, use `Authorization: Bearer <token>` or
+`X-DGPU-Gateway-Token: <token>`. The separate header preserves an existing project Bearer label.
+Scope the host firewall to the same subnet and use trusted transport for credentials.
+For a browser application hosted on another origin, add one or more explicit origins:
 
 ```powershell
-py app.py --lan --cors-origin http://192.168.1.60:3000 --no-browser
+py app.py --lan --lan-allow 192.168.1.0/24 --cors-origin http://192.168.1.60:3000 --no-browser
 ```
 
-Repeat `--cors-origin` for each allowed origin. `--cors-origin *` is supported for trusted-LAN
-prototyping but is not recommended for a shared network. Native clients do not need CORS.
+Repeat `--cors-origin` for each allowed browser origin. Native clients can call the API directly.
 
 ## Conventions
 
@@ -64,9 +65,7 @@ prototyping but is not recommended for a shared network. Native clients do not n
   `X-DGPU-API-Version` response header on JSON, download, passthrough, and SSE responses.
 - All request/response bodies are JSON. `Content-Type: application/json` on requests with a
   body; request bodies are capped at 10 MB.
-- **No authentication.** This is a local-trust-boundary service — anyone who can reach the
-  bound host/port can call any endpoint. Do not bind `--host` beyond `127.0.0.1`/`localhost`
-  without your own network-level access control.
+- Loopback mode trusts local callers. LAN mode validates the client network and shared token.
 - Error shape is the same everywhere: `{"error": "<message>"}` with an HTTP status code
   (`400` bad input, `404` not found, `409` a deployment change or service action is already in
   progress, `413` body too large, `415` a control endpoint needs `Content-Type: application/json`,

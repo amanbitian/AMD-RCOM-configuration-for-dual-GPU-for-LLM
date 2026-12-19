@@ -324,10 +324,10 @@ The default browser opens at `http://127.0.0.1:8090`. Use `--no-browser` to prev
 python .\app.py --config .\example.dual_gpu.toml --port 8095 --no-browser
 ```
 
-To deliberately allow LAN access, pass `--lan` (equivalent to `--host 0.0.0.0`) and follow
-[local_network_setup.md](local_network_setup.md). Other applications can discover the advertised
-OpenAI-compatible URL with `GET /api/health`; use `--cors-origin <origin>` when the caller is a
-browser app hosted on another origin.
+LAN mode requires a shared secret in `DGPU_LAN_TOKEN` and at least one client subnet via
+`--lan-allow`. Set these before passing `--lan`. Authenticate discovery and inference requests with
+the gateway token. Follow the setup guide for browser, API, and firewall configuration.
+[LAN setup](local_network_setup.md)
 
 The run database (`chat_runs/chatbot.sqlite3`) keeps every run and resource sample forever by
 default — there's no automatic retention policy. To prune old data, pass
@@ -584,9 +584,19 @@ They are held until both single-GPU lanes finish. Then the orchestrator:
 
 Important:
 
-- all lanes used by a multi-GPU model must share the same backend
-- multi-GPU models run last
-- `tensor_split` should be tuned to your hardware, not guessed randomly
+- Both lanes must share a backend and resolve to distinct PCI addresses. Set `pci_bus` for each
+  lane when the card names are identical.
+- `tensor_split` contains two positive proportions in largest-card-first order. The default uses
+  the configured VRAM sizes. Startup requires each lane to pass the capacity, live free-VRAM,
+  and resident-memory checks. Validated splits use llama.cpp's layer split.
+- Every split launch and recovery runs a deterministic correctness check before serving. The
+  default compares three prompts with fixed answers. To compare against a trusted single-card
+  or split run of the same model, capture a reference and set `split_canary_reference` on that
+  model in TOML. Relative reference paths resolve beside the config.
+
+```sh
+python -m dual_gpu_setup.canary --url http://127.0.0.1:8081 --model MODEL_ALIAS --output model-reference.json
+```
 
 ### Qwen 4 GGUF
 
@@ -1243,8 +1253,7 @@ Check:
 - current backend support is focused on `rocm` and `vulkan` (official llama.cpp builds or LM Studio's)
 - one active deployment at a time — a new deploy always replaces whatever was previously
   loaded, whether triggered from the dashboard or the [Client Integration API](CLIENT_API.md)
-- no authentication — the HTTP API (`app.py`) is a local-trust-boundary service; don't bind
-  `--host` beyond `127.0.0.1`/`localhost` without your own network-level access control
+- LAN clients share one gateway credential and the same access to the API and stored data
 - the KV-cache VRAM feasibility check (see [CHANGELOG.md](CHANGELOG.md)) is best-effort: a
   hybrid state-space/attention architecture, or a sliding-window architecture whose GGUF
   doesn't expose a per-layer pattern, falls back to the older file-size-only check rather

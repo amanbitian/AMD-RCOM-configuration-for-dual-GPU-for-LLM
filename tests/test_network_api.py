@@ -4,7 +4,9 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from urllib import request
+from urllib import error, request
+
+import pytest
 
 import app
 import launch_service
@@ -96,6 +98,49 @@ def test_launch_parser_supports_lan_and_repeated_cors_origins():
     )
     assert args.lan is True
     assert args.cors_origin == ["http://a", "http://b"]
+
+
+def test_lan_requires_credentials_and_an_explicit_subnet(monkeypatch):
+    monkeypatch.delenv("DGPU_LAN_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="LAN access requires"):
+        app.LanAccess("0.0.0.0", ["192.168.20.0/24"])
+    with pytest.raises(ValueError, match="LAN access requires"):
+        app.LanAccess("0.0.0.0", token="hash" * 8)
+    access = app.LanAccess("0.0.0.0", ["192.168.20.0/24"], "hash" * 8)
+    assert access.permits("192.168.20.10") and not access.permits("192.168.21.10")
+
+
+def test_lan_listener_guards_history_and_controls():
+    import base64
+
+    token = "test-secret" * 4
+    access = app.LanAccess("127.0.0.1", ["127.0.0.0/8"], token)
+    server = app.ChatbotHTTPServer(("127.0.0.1", 0), SimpleNamespace(health=lambda: {"status": "ok"}),
+                                   lan_access=access)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        for path, method in (("/api/chat-history", "GET"), ("/api/deploy", "POST"), ("/api/unload", "POST")):
+            with pytest.raises(error.HTTPError) as exc:
+                request.urlopen(request.Request(base + path, method=method), timeout=5)
+            assert exc.value.code == 401
+        for headers in (
+            {"Authorization": f"Bearer {token}"},
+            {"Authorization": "Basic " + base64.b64encode(f"dgpu:{token}".encode()).decode()},
+            {"X-DGPU-Gateway-Token": token, "Authorization": "Bearer project-label"},
+        ):
+            with request.urlopen(request.Request(base + "/api/health", headers=headers), timeout=5) as reply:
+                assert reply.status == 200 and reply.headers["Cache-Control"] == "no-store"
+        with pytest.raises(error.HTTPError) as exc:
+            request.urlopen(request.Request(base + "/api/deploy", data=b"{}", headers={
+                "Origin": "http://unlisted.example", "X-DGPU-Gateway-Token": token,
+            }), timeout=5)
+        assert exc.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_default_route_address_is_advertised_first(monkeypatch):

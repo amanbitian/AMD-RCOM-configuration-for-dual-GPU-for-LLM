@@ -18,6 +18,11 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import quote, urlencode
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from dual_gpu_setup.lan_access import gateway_request  # noqa: E402
+
 PROMPTS = [
     ("short", "Explain in two sentences why the sky is blue.", 128),
     ("code", "Write a Python function that merges two sorted lists into one sorted list, with a docstring and two tests.", 384),
@@ -33,13 +38,13 @@ def _post(url: str, body: dict[str, Any], timeout: float, lane: str | None) -> d
     headers = {"Content-Type": "application/json", "X-DGPU-No-History": "true"}
     if lane:
         headers["X-DGPU-Target"] = lane
-    req = urlrequest.Request(url, data=json.dumps(body).encode(), headers=headers)
+    req = gateway_request(url, data=json.dumps(body).encode(), headers=headers)
     with urlrequest.urlopen(req, timeout=timeout) as response:  # noqa: S310 - the user's own service
         return json.load(response)
 
 
 def _get(url: str, timeout: float = 30) -> Any:
-    with urlrequest.urlopen(url, timeout=timeout) as response:  # noqa: S310
+    with urlrequest.urlopen(gateway_request(url), timeout=timeout) as response:  # noqa: S310
         return json.load(response)
 
 

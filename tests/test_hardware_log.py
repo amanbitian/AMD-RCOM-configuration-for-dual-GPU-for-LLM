@@ -801,8 +801,9 @@ class _FakeLlama:
 
 
 @pytest.mark.parametrize("answers,ok", [
-    (["27", "27"], True),
-    (["The answer is 27.", "The answer is 27."], True),
+    (["27", "27", "maple-river-41", "maple-river-41", "ABC", "ABC"], True),
+    (["27", "27", "maple-river-41", "maple-river-41", "ACB", "ACB"], False),
+    (["28", "28"], False),                                   # readable and deterministic, but wrong
     (["", ""], False),                                       # empty
     (["\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09", "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09"], False),   # not text
     (["the the the the the the the the the the the the", "the the the the the the the the the the the the"], False),
@@ -817,7 +818,7 @@ def test_split_canary_verdicts(answers, ok):
     finally:
         fake.close()
     assert result["ok"] is ok and result["detail"]
-    assert result["expected_answer_seen"] is ("27" in answers[0])
+    assert result["expected_answer_seen"] is ok
 
 
 def test_split_canary_fails_when_the_server_is_unreachable():
@@ -826,41 +827,17 @@ def test_split_canary_fails_when_the_server_is_unreachable():
     assert run_split_canary("http://127.0.0.1:9", "m", timeout=1)["ok"] is False
 
 
-def _check_split_manager(tmp_path, mode, answers):
-    from types import SimpleNamespace
+def test_split_canary_accepts_a_captured_reference(tmp_path):
+    from dual_gpu_setup.canary import run_split_canary
 
-    import app
-
-    manager = object.__new__(app.DeploymentManager)
-    manager.config = SimpleNamespace(policy=SimpleNamespace(split_canary=mode))
-    fake = _FakeLlama(answers)
-    stopped = []
-    process = SimpleNamespace(base_url=fake.url, stop=lambda: stopped.append(True))
-    spec = {"multi": True, "target": "primary", "model": SimpleNamespace(name="big")}
-    return manager, spec, process, stopped, fake
-
-
-def test_a_corrupt_split_is_refused_in_refuse_mode_and_only_recorded_in_warn_mode(tmp_path):
-    import app
-
-    manager, spec, process, stopped, fake = _check_split_manager(tmp_path, "refuse", ["", ""])
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps({"version": 1, "model": "m", "answers": {
+        "sum": "The answer is 27.", "copy": "maple-river-41", "order": "ABC",
+    }}), encoding="utf-8")
+    fake = _FakeLlama(["The answer is 27."] * 2 + ["maple-river-41"] * 2 + ["ABC"] * 2)
     try:
-        with pytest.raises(app.AppError, match="failed the correctness canary"):
-            manager._check_split(spec, process)
-        assert stopped == [True] and manager.split_canary_results["primary"]["ok"] is False
-    finally:
-        fake.close()
-    manager, spec, process, stopped, fake = _check_split_manager(tmp_path, "warn", ["", ""])
-    try:
-        manager._check_split(spec, process)                            # recorded, not refused
-        assert stopped == [] and manager.split_canary_results["primary"]["ok"] is False
-        manager.config.policy.split_canary = "off"
-        manager.split_canary_results.clear()
-        manager._check_split(spec, process)
-        assert manager.split_canary_results == {}                      # off: no request is made
-        manager.config.policy.split_canary = "refuse"
-        manager._check_split({**spec, "multi": False}, process)        # single-GPU loads are never canaried
-        assert manager.split_canary_results == {}
+        assert not run_split_canary(fake.url, "other", reference=reference)["ok"]
+        assert run_split_canary(fake.url, "m", reference=reference)["ok"]
     finally:
         fake.close()
 

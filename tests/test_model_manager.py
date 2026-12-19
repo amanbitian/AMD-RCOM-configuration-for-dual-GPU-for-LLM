@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -283,6 +284,7 @@ def test_planner_counts_vram_our_idle_model_would_release(tmp_path, monkeypatch)
     manager._vram_need_gb = lambda spec: {lane.key: 6.0 for lane in spec["lanes"]}
     # 1 GB free now, but evicting "a" (6 GB) makes room: allowed.
     monkeypatch.setattr(app, "lane_free_vram_gb", lambda _config, _lanes: {"9070xt": 1.0, "r9700": 0.0})
+    _mock_measured_vram(monkeypatch, 6.0)
     manager._admit_vram = lambda spec: None
     target, _handle = manager.ensure_model("b")
     assert target == "9070xt" and manager.processes[0].stopped
@@ -294,10 +296,43 @@ def test_planner_refuses_before_evicting_when_nothing_can_fit(tmp_path, monkeypa
     manager.config.policy.vram_admission = True
     manager._vram_need_gb = lambda spec: {lane.key: (2.0 if spec["model"].name == "a" else 20.0) for lane in spec["lanes"]}
     monkeypatch.setattr(app, "lane_free_vram_gb", lambda _config, _lanes: {"9070xt": 3.0, "r9700": 10.0})
+    _mock_measured_vram(monkeypatch, 2.0)
     with pytest.raises(app.AppError, match="even after unloading idle models") as raised:
         manager.ensure_model("big")
     assert raised.value.status == HTTPStatus.SERVICE_UNAVAILABLE
     assert not manager.processes[0].stopped and set(manager.handles) == {"9070xt"}
+
+
+def _mock_measured_vram(monkeypatch, gb):
+    gpu = SimpleNamespace(adapter_memory=lambda: [{"name": "9070 XT", "luid": "small"}],
+                          process_adapter_memory=lambda pids: {pid: {"small": gb} for pid in pids})
+    monkeypatch.setattr(app, "get_host", lambda: SimpleNamespace(gpu=gpu))
+
+
+def test_failed_swap_restores_the_previous_handle(tmp_path):
+    manager = _manager(tmp_path, {("a", "9070xt"), ("b", "9070xt")})
+    _, previous = manager.ensure_model("a")
+    _release(previous)
+    prior_profile = manager.active_profile
+    previous.process.start = Mock()
+    incoming = FakeProcess()
+    incoming.start = Mock(side_effect=RuntimeError("load failed"))
+    manager._make_process = lambda *_: incoming
+    with pytest.raises(app.AppError, match="Previous models restored"):
+        manager.ensure_model("b")
+    assert previous.process.stopped and manager.handles["9070xt"] is previous
+    assert manager.active_profile == prior_profile and manager.state == "ready"
+    previous.process.start.assert_called_once()
+
+
+def test_lane_replacement_refuses_a_lane_owned_by_a_split(tmp_path):
+    manager = _manager(tmp_path, {("small", "9070xt")}, multi_fits=["split"])
+    _, split = manager.ensure_model("split")
+    _release(split)
+    with pytest.raises(app.AppError, match="belongs to a split") as exc:
+        manager.deploy_lane_for_client("small", "9070xt", None)
+    assert exc.value.status == HTTPStatus.CONFLICT
+    assert manager.handles == {"primary": split} and not split.process.stopped
 
 
 def test_unreadable_vram_does_not_block(tmp_path, monkeypatch):
@@ -314,14 +349,17 @@ def test_unreadable_vram_does_not_block(tmp_path, monkeypatch):
 
 
 def test_split_need_follows_tensor_split_in_launch_order(tmp_path, monkeypatch):
+    from dual_gpu_setup import split
+
     manager = object.__new__(app.DeploymentManager)
     manager.config = load_config(EXAMPLE)
     model = ModelConfig("big", "big.gguf", size_gb=30.0, tensor_split="2,1")
-    monkeypatch.setattr(app, "estimate_kv_cache_gb", lambda _path, _ctx: (2.0, ""))
+    monkeypatch.setattr(split, "estimate_kv_cache_gb", lambda *_: (2.0, ""))
     spec = {"target": "primary", "model": model, "lanes": [N9070, R9700], "context": 8192, "multi": True}
     need = manager._vram_need_gb(spec)
-    total = 30.0 + 2.0 + manager.config.policy.vram_headroom_gb
-    assert need["r9700"] == pytest.approx(total * 2 / 3) and need["9070xt"] == pytest.approx(total / 3)
+    margin = manager.config.policy.vram_headroom_gb
+    assert need["r9700"] == pytest.approx(32 * 2 / 3 + margin)
+    assert need["9070xt"] == pytest.approx(32 / 3 + margin)
 
 
 def test_linux_free_vram_comes_from_the_device_listing(monkeypatch):
@@ -330,7 +368,7 @@ def test_linux_free_vram_comes_from_the_device_listing(monkeypatch):
                ("ROCm2", "AMD Radeon(TM) Graphics (59564 MiB, 59413 MiB free)")]
     monkeypatch.setattr(lmstudio, "list_devices", lambda _config, _backend: devices)
     monkeypatch.setattr(lmstudio, "get_host", lambda: SimpleNamespace(gpu=SimpleNamespace(adapter_memory=lambda: [])))
-    free = lmstudio.lane_free_vram_gb(SimpleNamespace(), [R9700, N9070])
+    free = lmstudio.free_from_device_listing(SimpleNamespace(), [R9700, N9070])
     assert free == {"r9700": pytest.approx(15.625), "9070xt": 4.0}
 
 
@@ -342,6 +380,20 @@ def test_windows_free_vram_uses_the_os_view_not_hip(monkeypatch):
     monkeypatch.setattr(lmstudio, "list_devices", Mock(side_effect=AssertionError("HIP view must not be used")))
     free = lmstudio.lane_free_vram_gb(SimpleNamespace(), [R9700, N9070])
     assert free == {"r9700": pytest.approx(14.85), "9070xt": pytest.approx(3.05)}
+
+
+def test_identical_gpu_names_require_and_respect_pci_addresses(monkeypatch):
+    first = replace(R9700, match="same", pci_bus="0000:03:00.0")
+    second = replace(N9070, match="same", pci_bus="0000:07:00.0")
+    listing = [("ROCm0", "Same GPU 0000:07:00.0"), ("ROCm1", "Same GPU 0000:03:00.0")]
+    monkeypatch.setattr(lmstudio, "list_devices", lambda *_: listing)
+    assert lmstudio.resolve_device(SimpleNamespace(), first) == "ROCm1"
+    assert lmstudio.resolve_device(SimpleNamespace(), second) == "ROCm0"
+    with pytest.raises(RuntimeError, match="matches multiple"):
+        lmstudio.resolve_device(SimpleNamespace(), replace(first, pci_bus=""))
+    adapters = [{"name": "Same GPU", "pci_bus": lane.pci_bus, "total_gb": 16.0, "used_gb": used}
+                for lane, used in ((second, 12.0), (first, 4.0))]
+    assert lmstudio.free_from_adapters([first, second], adapters) == {"r9700": 12.0, "9070xt": 4.0}
 
 
 def test_adapter_usage_counters_are_summed_per_luid():

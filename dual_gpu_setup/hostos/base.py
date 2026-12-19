@@ -41,7 +41,7 @@ class GpuProbe(Protocol):
         ...
 
     def process_adapter_memory(self, pids: list[int]) -> dict[int, dict[str, float]]:
-        """{pid: {luid: resident GB}} -- empty where the OS never pages VRAM out (Linux)."""
+        """Resident GiB by PID and adapter identity (Windows LUID or Linux PCI address)."""
         ...
 
 

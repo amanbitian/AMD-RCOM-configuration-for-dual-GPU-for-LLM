@@ -242,8 +242,12 @@ class WindowsGpuReader:
             by_name.setdefault(adapter["name"].strip().lower(), []).append(adapter)
         gpus = []
         for adl in self.adl.adapters():
-            matches = by_name.get(adl.name.strip().lower(), [])
-            match = matches[0] if len(matches) == 1 else None  # two identical cards cannot be told apart by name
+            matches = [adapter for adapter in dxgi if adapter.get("pci_bus") == adl.pci_bus]
+            if not matches:
+                by_description = by_name.get(adl.name.strip().lower(), [])
+                if len(by_description) == 1 and not by_description[0].get("pci_bus"):
+                    matches = by_description
+            match = matches[0] if len(matches) == 1 else None
             gpus.append({"name": adl.name, "pci_bus": adl.pci_bus, "adl_index": adl.index,
                          "vram_total_bytes": match["dedicated_bytes"] if match else None,
                          "luid": match["luid"] if match else None})

@@ -6,8 +6,10 @@ dual-GPU orchestrator over plain HTTP while `app.py` is running (default
 additive to the existing dashboard UI — the UI keeps using `/api/deploy`, `/api/chat`,
 etc. exactly as before. Nothing below changes how metrics are computed.
 
-For a remote computer, start the GPU host with `app.py --lan` (or `--host 0.0.0.0`) and
-discover the correct address with `GET /api/health`. Use the returned `network.advertised_urls`
+For a remote computer, configure `DGPU_LAN_TOKEN` and a client subnet with `--lan-allow`
+before starting the GPU host with `app.py --lan`. Authenticate requests using
+`X-DGPU-Gateway-Token`, or use a Bearer token if your client only supports one API key.
+Discover the gateway address with `GET /api/health`. Use the returned `network.advertised_urls`
 value as the base host and append `/v1` for OpenAI-compatible clients. The remote computer
 does not need the models or GPU drivers; both GPUs remain on the host. `--lan` exposes the
 gateway only, while the individual llama-server ports remain loopback-only.
@@ -34,7 +36,7 @@ python launch_service.py --start --config /path/to/dual_gpu.toml
 For a GPU host serving another computer on the LAN:
 
 ```bash
-python launch_service.py --start --lan --config /path/to/dual_gpu.toml --no-browser
+python launch_service.py --start --lan --lan-allow 192.168.1.0/24 --config /path/to/dual_gpu.toml --no-browser
 ```
 
 For a browser app on a different origin, add `--cors-origin http://client-host:3000` (repeat it

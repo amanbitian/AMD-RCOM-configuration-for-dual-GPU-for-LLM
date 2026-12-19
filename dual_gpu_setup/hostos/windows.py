@@ -220,6 +220,39 @@ def luid_key(high: int, low: int) -> str:
     return f"0x{high & 0xFFFFFFFF:08x}_0x{low & 0xFFFFFFFF:08x}"
 
 
+class _OpenAdapterFromLuid(ctypes.Structure):
+    _fields_ = [("luid", _Luid), ("handle", ctypes.c_uint32)]
+
+
+class _QueryAdapterInfo(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_uint32), ("type", ctypes.c_uint32),
+                ("data", ctypes.c_void_p), ("size", ctypes.c_uint32)]
+
+
+class _AdapterAddress(ctypes.Structure):
+    _fields_ = [("bus", ctypes.c_uint32), ("device", ctypes.c_uint32), ("function", ctypes.c_uint32)]
+
+
+def _adapter_pci_bus(luid: _Luid) -> str:
+    try:
+        gdi = ctypes.windll.gdi32
+        opened = _OpenAdapterFromLuid(luid)
+        if gdi.D3DKMTOpenAdapterFromLuid(ctypes.byref(opened)) != 0:
+            return ""
+        try:
+            address = _AdapterAddress()
+            # KMTQAITYPE_ADAPTERADDRESS from d3dkmthk.h.
+            query = _QueryAdapterInfo(opened.handle, 6, ctypes.addressof(address), ctypes.sizeof(address))
+            if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(query)) == 0:
+                if address.bus <= 255 and address.device <= 31 and address.function <= 7:
+                    return f"0000:{address.bus:02x}:{address.device:02x}.{address.function}"
+        finally:
+            gdi.D3DKMTCloseAdapter(ctypes.byref(ctypes.c_uint32(opened.handle)))
+    except (OSError, AttributeError):
+        pass
+    return ""
+
+
 def dxgi_adapters() -> list[dict[str, Any]]:
     """Every display adapter's name, LUID and dedicated VRAM, from DXGI (no extra process)."""
     factory = ctypes.c_void_p()
@@ -236,6 +269,7 @@ def dxgi_adapters() -> list[dict[str, Any]]:
                 desc = _AdapterDesc1()
                 if _com(adapter, _GET_DESC1, ctypes.POINTER(_AdapterDesc1))(ctypes.byref(desc)) == 0:
                     adapters.append({"name": desc.description, "luid": luid_key(desc.luid.high, desc.luid.low),
+                                     "pci_bus": _adapter_pci_bus(desc.luid),
                                      "dedicated_bytes": int(desc.dedicated_video_memory)})
             finally:
                 _com(adapter, _RELEASE)()
@@ -304,7 +338,8 @@ class WindowsGpuProbe:
         usage = parse_adapter_usage(_run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                                           "(Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage' -EA SilentlyContinue)"
                                           ".CounterSamples | ForEach-Object { \"$($_.InstanceName) $($_.CookedValue)\" }"]))
-        return [{"name": adapter["name"], "luid": adapter["luid"], "total_gb": adapter["dedicated_bytes"] / 1024**3,
+        return [{"name": adapter["name"], "luid": adapter["luid"], "pci_bus": adapter.get("pci_bus", ""),
+                 "total_gb": adapter["dedicated_bytes"] / 1024**3,
                  "used_gb": usage[adapter["luid"]] / 1024**3}
                 for adapter in adapters if adapter["luid"] in usage]
 

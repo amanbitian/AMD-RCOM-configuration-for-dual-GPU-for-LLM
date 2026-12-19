@@ -33,13 +33,16 @@ from urllib.parse import parse_qs, urlparse
 from dual_gpu_setup.config import AppConfig, LaneConfig, ModelConfig, load_config
 from dual_gpu_setup.context_telemetry import ContextTelemetry, context_budget
 from dual_gpu_setup import settings as service_settings
-from dual_gpu_setup.lmstudio import is_primary_gguf, lane_free_vram_gb, model_runtime_config, model_size_gb, resolve_model_path
+from dual_gpu_setup.lmstudio import (
+    is_primary_gguf, lane_free_vram_gb, match_adapter, model_runtime_config, model_size_gb, resolve_model_path,
+)
 from dual_gpu_setup.lmstudio_gpus import GpuSelectionError, get_selection, release, set_selection
 from dual_gpu_setup.orchestrator import (
     cache_types_from_args, ctx_for, estimate_kv_cache_gb, lane_capacity_gb, offload_to_ram, offloaded_weights_gb, resolve_context_window,
 )
 from dual_gpu_setup.hostos import get_host
 from dual_gpu_setup.host_info import default_config_name, detached_process_kwargs, os_info, os_log_line
+from dual_gpu_setup.lan_access import LOOPBACK_HOSTS, TOKEN_HEADER, LanAccess
 from dual_gpu_setup.scheduling.leases import LeaseError, LeaseStore
 from dual_gpu_setup.server import PLACEMENT_MIN_VRAM_FRACTION, LlamaServerProcess, validate_model_files
 from dual_gpu_setup.gguf import (
@@ -55,7 +58,7 @@ from dual_gpu_setup.coding_agent import (
     COMMAND_MODES, SOURCE as CODING_SOURCE, AgentError, Cancelled, CodingAgent, stream_chat,
 )
 from dual_gpu_setup.harness_benchmark import EVAL_DIR, HarnessBenchmarks
-from dual_gpu_setup.canary import run_split_canary
+from dual_gpu_setup.split import plan_split
 from dual_gpu_setup.supervisor import CrashTracker
 from dual_gpu_setup.logs import LOGGER_NAME, is_routine_poll, setup_service_logging
 from dual_gpu_setup.process_registry import ProcessRegistry
@@ -82,8 +85,7 @@ OFFLOAD_SPARE_GB = 0.5  # a little more than needed moves to system RAM, as the 
 RAM_SPARE_GB = 2.0  # system RAM left free when a model is put there
 DEFAULT_REASONING_PRESETS = {"off": 0, "low": 1024, "medium": 4096, "high": 8192}
 
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-CORS_ALLOWED_HEADERS = (
+CORS_ALLOWED_HEADERS = TOKEN_HEADER + ", " + (
     "Content-Type, Authorization, X-DGPU-Project, X-DGPU-Agent-Role, X-DGPU-Session, "
     "X-DGPU-Task, X-DGPU-Task-Label, X-DGPU-Capture-Content, X-DGPU-No-History, "
     "X-DGPU-Connection-Type, X-DGPU-Target, X-Lease-Token"
@@ -1837,6 +1839,7 @@ class DeploymentManager:
     # Called with the lane keys a deployment would occupy; raises AppError(409) when a lane is
     # leased (e.g. by a training run). Installed by ApplicationState.
     lease_guard: Any = None
+    lane_leases: LeaseStore | None = None
 
     def __init__(self, config: AppConfig, data_dir: Path, store: RunStore):
         self.config = config
@@ -1998,7 +2001,8 @@ class DeploymentManager:
                 if model.reasoning_budget is not None
                 else self.config.policy.reasoning_budget
             ),
-            "coding_reasoning": model_reasoning(path),
+            "coding_reasoning": ({**model_reasoning(path), "thinking_toggle": True}
+                                 if model.brilliance_root else model_reasoning(path)),
             "tensor_split": model.tensor_split or None,
         }
 
@@ -2038,6 +2042,73 @@ class DeploymentManager:
     def _check_leases(self, specs: list[dict[str, Any]]) -> None:
         if self.lease_guard is not None:
             self.lease_guard({lane.key for spec in specs for lane in spec["lanes"]})
+
+    @contextmanager
+    def _reserve_lanes(self, specs: list[dict[str, Any]], victims: list[ServerHandle]):
+        lanes = {lane.key for spec in specs for lane in spec["lanes"]}
+        lanes.update(lane.key for handle in victims for lane in handle.lanes)
+        if self.lane_leases is None:
+            self._check_leases(specs)
+            yield
+            return
+        try:
+            with self.lane_leases.reserve_inference(lanes):
+                yield
+        except LeaseError as exc:
+            raise AppError(str(exc), exc.status) from exc
+
+    def _start_process(self, spec: dict[str, Any], process: LlamaServerProcess) -> None:
+        if spec["multi"]:
+            if self.config.policy.kill_busy_ports:
+                self._reap_orphans_safely(spec["lanes"])
+        else:
+            self._admit_vram(spec)
+        try:
+            process.start()
+        finally:
+            self._record_split_result(spec["target"], spec["model"], process)
+
+    def _record_split_result(self, target: str, model: ModelConfig, process: LlamaServerProcess) -> None:
+        result = getattr(process, "split_canary_result", None)
+        with self.lock:
+            results = self.__dict__.setdefault("split_canary_results", {})
+            if isinstance(result, dict):
+                results[target] = {**result, "model": model.name, "pid": getattr(process.proc, "pid", None)}
+            else:
+                results.pop(target, None)
+
+    def _restore_victims(self, victims: list[ServerHandle], previous: tuple, message: str) -> str:
+        """Restart the exact prior processes while their lanes are still reserved."""
+        restored = {}
+        failed = []
+        for handle in victims:
+            spec = self._handle_spec(handle)
+            try:
+                self._start_process(spec, handle.process)
+                restored[handle.target] = handle
+            except (Exception, SystemExit) as exc:
+                failed.append(f"{handle.target}: {exc}")
+        if failed:
+            message += " | Restore failed on " + ", ".join(failed)
+        elif victims:
+            message += " | Previous models restored."
+        with self.lock:
+            self.handles.update(restored)
+            self.mode, self.active_profile, self.deployment_id, requested = previous
+            if failed:
+                self._refresh_profile_locked(requested)
+            self.state = "error" if not self.handles else ("degraded" if failed else "ready")
+            self.error = message
+        return message
+
+    def _previous_deployment(self) -> tuple:
+        with self.lock:
+            return self.mode, self.active_profile, self.deployment_id, self._requested_names_locked()
+
+    @staticmethod
+    def _handle_spec(handle: ServerHandle) -> dict[str, Any]:
+        return {"target": handle.target, "model": handle.model, "lanes": handle.lanes,
+                "context": handle.process.ctx_size, "multi": len(handle.lanes) > 1}
 
     def _supervise_loop(self) -> None:
         while not self._guard_stop.wait(5.0):
@@ -2099,18 +2170,29 @@ class DeploymentManager:
             if not self.transition_lock.acquire(blocking=False):
                 continue  # a deploy or swap is running: try again on the next tick
             try:
+                if self.handles.get(target) is not handle:
+                    pending.pop(target, None)
+                    continue
                 pending.pop(target, None)
                 lanes = [lane.key for lane in handle.lanes]
                 lane = lanes[0] if lanes else None
                 try:
-                    handle.process.restart()   # same process object: same lane, device and model, never another GPU
+                    with self._reserve_lanes([{"lanes": handle.lanes}], []):
+                        with self.lock:
+                            del self.handles[target]
+                        try:
+                            handle.process.restart()
+                        finally:
+                            self._record_split_result(target, handle.model, handle.process)
+                            with self.lock:
+                                self.handles[target] = handle
                     self._emit("server_restarted", "info", {"target": target, "model": handle.model.name, "lanes": lanes}, lane)
                     with self.lock:
                         if self.state == "degraded" and all(h.process.proc is not None and h.process.proc.poll() is None
                                                             for h in self.handles.values()):
                             self.state, self.error = "ready", None
                     done.append(f"restarted {target}")
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, SystemExit) as exc:  # noqa: BLE001
                     self._emit("restart_failed", "error", {"target": target, "error": str(exc)[:300]}, lane)
                     verdict, delay = tracker.record_crash(target)
                     if verdict == "restart":
@@ -2153,33 +2235,49 @@ class DeploymentManager:
     def deploy(self, profile: dict[str, Any]) -> dict[str, Any]:
         if not self.transition_lock.acquire(blocking=False):
             raise AppError("Another deployment change is already in progress.", HTTPStatus.CONFLICT)
+        reservations = ExitStack()
         try:
             mode = str(profile.get("mode", ""))
             if mode not in self.VALID_MODES:
                 raise AppError(f"Unsupported mode: {mode}")
             specs = self._validate_profile(mode, profile)
-            self._check_leases(specs)
+            victims = list(self.handles.values())
+            reservations.enter_context(self._reserve_lanes(specs, victims))
+            previous = self._previous_deployment()
+            deployment_id = str(uuid.uuid4())
+            run_dir = self.data_dir / "deployments" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            processes = [self._prepare_process(spec, run_dir) for spec in specs]
+            physical = [item for process in processes for item in (getattr(process, "lane_pci", None) or {}).values()]
+            ordinals = [(process.backend, process.physical_device) for process in processes
+                        if getattr(process, "physical_device", None)]
+            if len(physical) != len(set(physical)) or len(ordinals) != len(set(ordinals)):
+                raise AppError("The requested lanes resolve to the same physical GPU.")
+            self._preflight_swap(specs, victims, processes)
+            self.store.begin_deployment(deployment_id, mode, profile)
             if "_abort_drain" in self.__dict__:
                 self._abort_drain.clear()
             with self.lock:
                 self.state = "switching"
                 self.error = None
-            self._stop_all()
-            deployment_id = str(uuid.uuid4())
-            self.store.begin_deployment(deployment_id, mode, profile)
-            with self.lock:
+                self.handles = {}
                 self.deployment_id = deployment_id
-            run_dir = self.data_dir / "deployments" / datetime.now().strftime("%Y%m%d-%H%M%S")
-            run_dir.mkdir(parents=True, exist_ok=True)
             started: dict[str, ServerHandle] = {}
             errors: list[str] = []
-
-            def start_one(spec: dict[str, Any]) -> None:
+            stopped = []
+            for victim in victims:
                 try:
-                    self._admit_vram(spec)
-                    process = self._make_process(spec, run_dir)
-                    process.start()
-                    self._check_split(spec, process)
+                    self._stop_handle(victim)
+                    stopped.append(victim)
+                except Exception as exc:
+                    with self.lock:
+                        self.handles.update({handle.target: handle for handle in victims if handle not in stopped})
+                    errors.append(f"{victim.target}: {exc}")
+                    break
+
+            def start_one(spec: dict[str, Any], process: LlamaServerProcess) -> None:
+                try:
+                    self._start_process(spec, process)
                     handle = ServerHandle(spec["target"], spec["model"], spec["lanes"], process, spec.get("workload_kind"))
                     with self.lock:
                         started[spec["target"]] = handle
@@ -2187,22 +2285,21 @@ class DeploymentManager:
                     with self.lock:
                         errors.append(f"{spec['target']}: {exc}")
 
-            threads = [threading.Thread(target=start_one, args=(spec,), daemon=True) for spec in specs]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
+            if not errors:
+                threads = [threading.Thread(target=start_one, args=(spec, process), daemon=True)
+                           for spec, process in zip(specs, processes)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
 
             if errors:
                 for handle in started.values():
-                    handle.process.stop()
-                message = "; ".join(errors)
-                with self.lock:
-                    self.state = "error"
-                    self.mode = "idle"
-                    self.handles = {}
-                    self.error = message
-                    self.active_profile = None
+                    try:
+                        handle.process.stop()
+                    except Exception as exc:
+                        errors.append(f"Could not clean up {handle.target}: {exc}")
+                message = self._restore_victims(stopped, previous, "; ".join(errors))
                 self.store.update_deployment(deployment_id, "failed", error=message)
                 raise AppError(message, HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -2217,8 +2314,11 @@ class DeploymentManager:
                 "ready",
                 servers=[handle.public() for handle in started.values()],
             )
+            if previous[2] and victims:
+                self.store.update_deployment(previous[2], "stopped")
             return self.status()
         finally:
+            reservations.close()
             self.transition_lock.release()
 
     def unload(self, lane: str | None = None, orphans_only: bool = False, force: bool = False,
@@ -2244,6 +2344,7 @@ class DeploymentManager:
                            "Use Stop now to end the wait.", HTTPStatus.CONFLICT)
         if abort is not None:
             abort.set() if force else abort.clear()
+        reservations = ExitStack()
         try:
             if orphans_only:
                 self.reap_orphans()
@@ -2252,8 +2353,10 @@ class DeploymentManager:
                 target = self._lane(lane)
                 if model is not None and not self._lane_serves(target, model):
                     return {**self.status(), "released": False}
+                reservations.enter_context(self._reserve_lanes([], self._occupants([target])))
                 released = self._unload_lane(target)
                 return {**self.status(), "released": released}
+            reservations.enter_context(self._reserve_lanes([], list(self.handles.values())))
             with self.lock:
                 self.state = "switching"
             self._stop_all()
@@ -2266,6 +2369,7 @@ class DeploymentManager:
                 self.deployment_id = None
             return self.status()
         finally:
+            reservations.close()
             if abort is not None:
                 abort.clear()
             self.transition_lock.release()
@@ -2358,7 +2462,9 @@ class DeploymentManager:
     def shutdown(self) -> None:
         self._guard_stop.set()
         self.sampler.stop()
-        self._stop_all()
+        with self.transition_lock:
+            with self._reserve_lanes([], list(self.handles.values())):
+                self._stop_all()
 
     def _residency_loop(self) -> None:
         while not self._guard_stop.wait(max(5.0, self.config.policy.residency_check_seconds)):
@@ -2387,8 +2493,8 @@ class DeploymentManager:
         adapters = gpu.adapter_memory()
         luid_by_lane = {}
         for lane in self.config.lanes:
-            luid_by_lane[lane.key] = next(
-                (adapter["luid"] for adapter in adapters if lane.match.lower() in adapter["name"].lower()), None)
+            adapter = match_adapter(lane, adapters)
+            luid_by_lane[lane.key] = adapter["luid"] if adapter else None
         usage = gpu.process_adapter_memory([handle.process.pid for handle in candidates])
         warmed: list[str] = []
         for handle in candidates:
@@ -2481,6 +2587,8 @@ class DeploymentManager:
                 context = resolve_context_window(self.config, context, int(input_tokens), int(max_output_tokens))
             except ValueError as exc:
                 raise AppError(str(exc)) from exc
+        if source.brilliance_root and context > source.ctx_size:
+            raise AppError(f"{source.name} has a configured VRAM budget for up to {source.ctx_size:,} tokens.")
         budget = int(raw.get("reasoning_budget", source.reasoning_budget if source.reasoning_budget is not None else self.config.policy.reasoning_budget))
         if budget < -1:
             raise AppError("Reasoning budget must be -1 (unlimited) or non-negative.")
@@ -2499,7 +2607,9 @@ class DeploymentManager:
         if raw.get("workload_kind") == "coding_agent":
             budget, reasoning_mode = -1, "auto"
             capabilities = model_reasoning(path)
-            if effort not in capabilities["efforts"]:
+            if effort not in capabilities["efforts"] and not (
+                effort == "off" and (source.brilliance_root or capabilities["thinking_toggle"])
+            ):
                 raise AppError(f"Unsupported reasoning effort '{effort}'. Available: {', '.join(capabilities['efforts'])}.")
         tensor_split = str(raw.get("tensor_split") or source.tensor_split)
         model = replace(source, ctx_size=context, reasoning_budget=budget,
@@ -2582,7 +2692,7 @@ class DeploymentManager:
     def _offloaded(self, model: ModelConfig, lane: LaneConfig) -> ModelConfig:
         """`model`, keeping in system RAM what `lane` has no room for. Returned as it is when it fits, or cannot be
         made to: _validate_capacity says why."""
-        if model.pin_lane and model.pin_lane != lane.key:
+        if model.brilliance_root or (model.pin_lane and model.pin_lane != lane.key):
             return model
         path = resolve_model_path(self.config, model)
         size = model_size_gb(self.config, model)
@@ -2637,6 +2747,14 @@ class DeploymentManager:
                 model_runtime_config(self.config, lanes[0].backend, path, multi=len(lanes) > 1)
             except RuntimeError as exc:
                 raise AppError(str(exc)) from exc
+        if len(lanes) > 1:
+            if model.brilliance_root:
+                raise AppError("The managed Brilliance profile supports its single pinned PCI lane.")
+            try:
+                plan_split(self.config, lanes, model, path, model.ctx_size)
+            except ValueError as exc:
+                raise AppError(str(exc)) from exc
+            return
         lane_args = getattr(lanes[0], "extra_args", []) if len(lanes) == 1 else []
         # weights kept on the CPU (--cpu-moe / --n-cpu-moe / -ngl) do not take VRAM
         offloaded = offloaded_weights_gb(path, size, lane_args, model.extra_args, gpu_layers=model.gpu_layers)
@@ -2666,24 +2784,6 @@ class DeploymentManager:
                 f"but {lane_label} has a safe budget of {capacity:.2f} GB. Lower the context window, "
                 "choose another GPU, or use multi-GPU mode."
             )
-
-    def _check_split(self, spec: dict[str, Any], process: Any) -> None:
-        """After a model is split across GPUs, prove its output is sane (see canary.py). Policy `split_canary`:
-        "off" skips it, "warn" records a failure in `split_canary_results` and the log, "refuse" also stops the
-        server and fails the load."""
-        mode = str(getattr(self.config.policy, "split_canary", "warn"))
-        if not spec.get("multi") or mode == "off":
-            return
-        result = run_split_canary(process.base_url, spec["model"].name)
-        self.__dict__.setdefault("split_canary_results", {})[spec["target"]] = {**result, "model": spec["model"].name}
-        if result["ok"]:
-            return
-        print(f"[canary] split model {spec['model'].name}: {result['detail']}", flush=True)
-        if mode == "refuse":
-            process.stop()
-            raise AppError(f"{spec['model'].name} was refused: it is split across GPUs and failed the correctness canary "
-                           f"({result['detail']}). Use a single GPU, a different llama.cpp build, or set "
-                           "policy.split_canary = \"warn\" to accept it anyway.", HTTPStatus.CONFLICT)
 
     def automatic_lanes(self) -> list[LaneConfig]:
         """Lanes automatic features may use. A lane switched to `auto_use = false` is never chosen by auto-placement,
@@ -2825,15 +2925,17 @@ class DeploymentManager:
                 adapters_job, usage_job = pool.submit(gpu.adapter_memory), pool.submit(gpu.process_adapter_memory, pids)
                 adapters, usage = adapters_job.result(), usage_job.result()
             for lane in self.config.lanes:
-                adapter = next((item for item in adapters if lane.match.lower() in item["name"].lower()), None)
+                adapter = match_adapter(lane, adapters)
                 if adapter:
                     ours = sum(per_adapter.get(adapter["luid"], 0.0) for per_adapter in usage.values())
                     room[lane.key] = {"total": adapter["total_gb"], "other": max(0.0, adapter["used_gb"] - ours)}
-            if not adapters:  # Linux: only the free figure, which cannot tell our servers from other programs
-                held = {lane.key for handle in handles for lane in handle.lanes}
+            if not adapters:
                 for key, free in lane_free_vram_gb(self.config, list(self.config.lanes)).items():
-                    if key not in held:
-                        room[key]["other"] = max(0.0, room[key]["total"] - free)
+                    lane = self._lane(key)
+                    ours = sum(usage.get(handle.process.pid, {}).get(
+                        (getattr(handle.process, "lane_pci", None) or {}).get(key) or lane.pci_bus, 0.0)
+                        for handle in handles if handle.process.proc is not None and lane in handle.lanes)
+                    room[key]["other"] = max(0.0, room[key]["total"] - free - ours)
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - unreadable counters: plan with the configured sizes
             print(f"[plan] could not read GPU memory: {exc}", flush=True)
         self._gpu_room_cache = (time.monotonic(), room)
@@ -2870,42 +2972,48 @@ class DeploymentManager:
                 spec = self._validate_profile(mode, {"mode": mode, "model": entry})[0]
             except AppError as exc:
                 return str(exc), 0.0
-            if self.config.policy.vram_admission:
+            if self.config.policy.vram_admission or multi:
                 for key, need in self._vram_need_gb(spec).items():
                     available = max(0.0, room[key]["total"] - room[key]["other"])
                     if need > available:
                         return f"It needs {need:.1f} GB on {key}, where {available:.1f} GB can be freed.", 0.0
             return None, spec["model"].offload_gb
 
-        def memory(lane: LaneConfig, share: float, tokens: int, moved: float = 0.0) -> dict[str, float]:
-            return load_plan.gpu_memory(room[lane.key]["total"], room[lane.key]["other"], (weights - moved) * share,
-                                        (load_plan.context_gb(meta, tokens, *types) or 0.0) * share)
+        estimates = {}
 
-        def shares(group: list[LaneConfig]) -> dict[str, float]:
+        def memory(lane: LaneConfig, tokens: int, moved: float = 0.0) -> dict[str, float]:
+            total, other = room[lane.key]["total"], room[lane.key]["other"]
             if not multi:
-                return {group[0].key: 1.0}
-            need = self._vram_need_gb({"model": model, "lanes": group, "context": chosen, "multi": True})
-            return {key: value / sum(need.values()) for key, value in need.items()}
+                return load_plan.gpu_memory(total, other, weights - moved, load_plan.context_gb(meta, tokens, *types) or 0.0)
+            if tokens not in estimates:
+                try:
+                    estimates[tokens] = plan_split(self.config, lanes, model, path, tokens, validate=False)
+                except ValueError as exc:
+                    raise AppError(str(exc)) from exc
+            placement = estimates[tokens]
+            model_gb = placement.weights[lane.key]
+            cache_gb = placement.cache[lane.key]
+            return load_plan.gpu_memory(total, other, model_gb, cache_gb,
+                                        placement.required[lane.key] - model_gb - cache_gb)
 
         limit = trained or load_plan.SIZES[-1]
         targets = []
         for group in [lanes] if multi else [[lane] for lane in lanes]:
-            part = shares(group)
             reason, moved = verdict(group, chosen)
 
             def comfortable(tokens: int) -> bool:
-                return (all(memory(lane, part[lane.key], tokens)["free_gb"] >= load_plan.TIGHT_GB for lane in group)
+                return (all(memory(lane, tokens)["free_gb"] >= load_plan.TIGHT_GB for lane in group)
                         and verdict(group, tokens) == (None, 0.0))
 
             def step(tokens: int) -> dict[str, Any]:
                 refused, gb = verdict(group, tokens)
-                over = sum(memory(lane, part[lane.key], tokens, gb)["over_gb"] for lane in group)
+                over = sum(memory(lane, tokens, gb)["over_gb"] for lane in group)
                 return {"tokens": tokens, "over_gb": round(over, 2), "offload_gb": gb, "blocked": bool(refused)}
 
             most = load_plan.largest(comfortable, limit)
             steps = [step(tokens) for tokens in load_plan.size_choices(trained, chosen, most or 0)]
             for lane in group:
-                targets.append({"lane": lane.key, "display": lane.display, **memory(lane, part[lane.key], chosen, moved),
+                targets.append({"lane": lane.key, "display": lane.display, **memory(lane, chosen, moved),
                                 "offload_gb": moved,
                                 "blocked": reason, "largest": most, "steps": steps})
         system = (self.sampler.latest() or {}).get("system") or {}
@@ -2969,42 +3077,41 @@ class DeploymentManager:
             raw["reasoning_budget"] = reasoning_budget
         profile = {"mode": "single_gpu", "model": raw}
         spec = self._validate_profile("single_gpu", profile)[0]
-        self._check_leases([spec])
 
         # Blocking is intentional: two lane workers can finish together, and the
         # second should wait for the first model load instead of failing with 409.
         self.transition_lock.acquire()
-        if "_abort_drain" in self.__dict__:
-            self._abort_drain.clear()
-        with self.lock:
-            requested_by_lane = self._requested_model_names_by_lane()
-        requested_by_lane[lane.key] = model_name
-        deployment_id = str(uuid.uuid4())
-        self.store.begin_deployment(deployment_id, "lane_replace", profile)
+        reservations = ExitStack()
         try:
+            if "_abort_drain" in self.__dict__:
+                self._abort_drain.clear()
+            victims = self._occupants([lane])
+            if any(len(handle.lanes) > 1 for handle in victims):
+                raise AppError("This lane belongs to a split model. Unload the split or deploy a new profile.",
+                               HTTPStatus.CONFLICT)
+            reservations.enter_context(self._reserve_lanes([spec], victims))
+            previous = self._previous_deployment()
+            requested_by_lane = self._requested_model_names_by_lane()
+            requested_by_lane[lane.key] = model_name
+            deployment_id = str(uuid.uuid4())
+            run_dir = self.data_dir / "deployments" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            process = self._prepare_process(spec, run_dir)
+            self._check_process_overlap(process, victims)
+            self._preflight_swap([spec], victims, [process])
+            self.store.begin_deployment(deployment_id, "lane_replace", profile)
             with self.lock:
                 old_handle = self.handles.pop(lane.key, None)
                 if not self.handles:
                     self.state = "switching"
                 self.error = None
-            if old_handle is not None:
-                self._stop_handle(old_handle)
-
-            run_dir = self.data_dir / "deployments" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            run_dir.mkdir(parents=True, exist_ok=True)
             try:
-                self._admit_vram(spec)
-                process = self._make_process(spec, run_dir)
-                process.start()
+                if old_handle is not None:
+                    self._stop_handle(old_handle)
+                self._start_process(spec, process)
                 handle = ServerHandle(spec["target"], spec["model"], spec["lanes"], process, spec.get("workload_kind"))
             except BaseException as exc:
-                message = f"{lane.key}: {exc}"
-                with self.lock:
-                    self.state = "ready" if self.handles else "error"
-                    self.mode = "parallel_models" if len(self.handles) > 1 else (
-                        "single_gpu" if self.handles else "idle"
-                    )
-                    self.error = message
+                message = self._restore_victims(victims, previous, f"{lane.key}: {exc}")
                 self.store.update_deployment(deployment_id, "failed", error=message)
                 raise AppError(message, HTTPStatus.INTERNAL_SERVER_ERROR) from exc
 
@@ -3029,28 +3136,22 @@ class DeploymentManager:
             self.store.update_deployment(deployment_id, "ready", servers=servers)
             return self.status()
         finally:
+            reservations.close()
             self.transition_lock.release()
 
     def _vram_need_gb(self, spec: dict[str, Any]) -> dict[str, float]:
-        """VRAM a spec takes per lane: weights (+ draft) + estimated KV cache + headroom. A
-        multi-GPU spec is split in --tensor-split proportion (else by lane VRAM), in the same
-        largest-lane-first device order LlamaServerProcess.for_multi_gpu launches with."""
+        """Estimated memory required per lane."""
         model = spec["model"]
         path = resolve_model_path(self.config, model)
-        lane_args = getattr(spec["lanes"][0], "extra_args", []) if not spec["multi"] else []
+        if spec["multi"]:
+            return plan_split(self.config, spec["lanes"], model, path, spec["context"], validate=False).required
+        lane_args = getattr(spec["lanes"][0], "extra_args", [])
         kv_gb, _note = kv_estimate(path, spec["context"], lane_args, model.extra_args)
         offloaded = offloaded_weights_gb(path, model_size_gb(self.config, model), lane_args, model.extra_args,
                                          gpu_layers=model.gpu_layers)
         total = (model_size_gb(self.config, model) - offloaded + self._draft_footprint_gb(model)
                  + (kv_gb or 0.0) + self.config.policy.vram_headroom_gb)
-        lanes = sorted(spec["lanes"], key=lambda lane: lane.vram_gb, reverse=True) if spec["multi"] else spec["lanes"]
-        try:
-            shares = [float(part) for part in model.tensor_split.split(",")] if spec["multi"] and model.tensor_split else []
-        except ValueError:
-            shares = []
-        if len(shares) != len(lanes) or sum(shares) <= 0:
-            shares = [lane.vram_gb for lane in lanes]
-        return {lane.key: total * share / sum(shares) for lane, share in zip(lanes, shares)}
+        return {spec["lanes"][0].key: total}
 
     def _admit_vram(self, spec: dict[str, Any], wait_seconds: float = 20.0) -> None:
         """GPU-only placement. On Windows a GPU that runs out of VRAM silently backs the rest
@@ -3206,32 +3307,94 @@ class DeploymentManager:
             best = min(options, key=rank)  # min() keeps the first (smallest-lane) option on ties
             return best, self._occupants(best["lanes"])
 
-    def _vram_shortfall(self, options: list[dict[str, Any]]) -> dict[int, str] | None:
+    def _vram_shortfall(self, options: list[dict[str, Any]],
+                        victims: list[ServerHandle] | None = None,
+                        strict: bool = False) -> dict[int, str] | None:
         """Per option: "" when it fits the VRAM free now plus what evicting our own servers on
         its lanes would release, else a description of the shortfall. None when VRAM admission
         is off or free VRAM cannot be read (the per-start check stays the final word)."""
-        if not self.config.policy.vram_admission:
+        if not self.config.policy.vram_admission and not any(spec["multi"] for spec in options):
             return None
         try:
             free = lane_free_vram_gb(self.config, list(self.config.lanes))
         except (Exception, SystemExit):  # noqa: BLE001
-            return None
-        if not free:
+            free = {}
+        if not free and not strict:
             return None
         with self.lock:
-            released: dict[str, float] = {}
-            for handle in self.handles.values():
-                held = {"target": handle.target, "model": handle.model, "lanes": handle.lanes,
-                        "context": handle.process.ctx_size, "multi": len(handle.lanes) > 1}
-                for key, gb in self._vram_need_gb(held).items():
-                    released[key] = released.get(key, 0.0) + gb
+            handles = list(self.handles.values()) if victims is None else victims
+        released: dict[str, float] = {}
+        unknown: set[str] = set()
+        if handles:
+            try:
+                gpu = get_host().gpu
+                adapters = gpu.adapter_memory()
+                pids = [handle.process.pid for handle in handles if handle.process.proc is not None
+                        and handle.process.proc.poll() is None]
+                usage = gpu.process_adapter_memory(pids)
+            except Exception:
+                adapters, usage = [], {}
+            for handle in handles:
+                if handle.process.proc is None or handle.process.proc.poll() is not None:
+                    continue
+                resident = usage.get(handle.process.pid, {})
+                for lane in handle.lanes:
+                    bus = (getattr(handle.process, "lane_pci", None) or {}).get(lane.key) or lane.pci_bus
+                    adapter = match_adapter(replace(lane, pci_bus=bus), adapters)
+                    identity = adapter["luid"] if adapter else bus
+                    if identity not in resident:
+                        unknown.add(lane.key)
+                    else:
+                        released[lane.key] = released.get(lane.key, 0.0) + resident[identity]
         result: dict[int, str] = {}
         for spec in options:
+            required = self._vram_need_gb(spec)
             short = [f"{key} needs {gb:.1f} GB, {free[key] + released.get(key, 0.0):.1f} GB obtainable"
-                     for key, gb in self._vram_need_gb(spec).items()
-                     if key in free and free[key] + released.get(key, 0.0) < gb]
+                     for key, gb in required.items()
+                     if key in free and key not in unknown and free[key] + released.get(key, 0.0) < gb]
+            if strict and spec["multi"]:
+                short.extend(f"free VRAM cannot be verified on {key}" for key in required.keys() - free.keys())
             result[id(spec)] = ", ".join(short)
         return result
+
+    def _preflight_swap(self, specs: list[dict[str, Any]], victims: list[ServerHandle],
+                        processes: list[LlamaServerProcess]) -> None:
+        if not victims:
+            return
+        strict = any(getattr(process, "split_placement", None) for process in processes)
+        shortfalls = self._vram_shortfall(specs, victims, strict=strict)
+        for spec in specs:
+            short = shortfalls and shortfalls[id(spec)]
+            if short:
+                raise AppError(f"Not enough free VRAM to load {spec['model'].name} after unloading ({short}).",
+                               HTTPStatus.SERVICE_UNAVAILABLE)
+
+    def _prepare_process(self, spec: dict[str, Any], run_dir: Path) -> LlamaServerProcess:
+        try:
+            process = self._make_process(spec, run_dir)
+            if isinstance(process, LlamaServerProcess):
+                arguments = [*(process.lane_extra_args or []), *process.model.extra_args]
+                if process.host not in LOOPBACK_HOSTS or any(arg.split("=", 1)[0] == "--host" for arg in arguments):
+                    raise ValueError("Gateway-managed llama-server processes must bind to loopback.")
+            return process
+        except (Exception, SystemExit) as exc:
+            if isinstance(exc, AppError):
+                raise
+            raise AppError(str(exc)) from exc
+
+    def _check_process_overlap(self, process: LlamaServerProcess, victims: list[ServerHandle]) -> None:
+        buses = set((getattr(process, "lane_pci", None) or {}).values())
+        ordinal = getattr(process, "physical_device", None)
+        with self.lock:
+            for handle in self.handles.values():
+                if handle in victims:
+                    continue
+                active = handle.process
+                same_bus = buses.intersection((getattr(active, "lane_pci", None) or {}).values())
+                same_device = ordinal and ordinal == getattr(active, "physical_device", None) and active.backend == process.backend
+                if same_bus or same_device:
+                    raise AppError(f"The requested lane resolves to the GPU already used by {handle.target}.",
+                                   HTTPStatus.CONFLICT)
 
     def _requested_names_locked(self) -> dict[str, str]:
         requested = self._requested_model_names_by_lane()
@@ -3299,6 +3462,7 @@ class DeploymentManager:
             return found
         if not self.transition_lock.acquire(timeout=self.config.project.start_timeout_seconds):
             raise AppError("Another model is still loading; retry shortly.", HTTPStatus.SERVICE_UNAVAILABLE)
+        reservations = ExitStack()
         if "_abort_drain" in self.__dict__:
             self._abort_drain.clear()  # a stale "Stop now" must not cut this swap's wait short
         try:
@@ -3316,6 +3480,16 @@ class DeploymentManager:
                 if not wider or exact:
                     raise
                 spec, victims = self._plan_auto_load(requested, lane_key, offload=offload)
+            reservations.enter_context(self._reserve_lanes([spec], victims))
+            previous = self._previous_deployment()
+            profile = {"mode": "single_large_model" if spec["multi"] else "single_gpu", "workload_kind": "coding_agent",
+                       "model": {"model": requested, **({} if spec["multi"] else {"lane": spec["target"]})}}
+            deployment_id = str(uuid.uuid4())
+            run_dir = self.data_dir / "deployments" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            process = self._prepare_process(spec, run_dir)
+            self._check_process_overlap(process, victims)
+            self._preflight_swap([spec], victims, [process])
             for victim in victims:
                 victim.wait_idle(self.config.policy.drain_timeout_seconds)
             with self.lock:
@@ -3326,6 +3500,7 @@ class DeploymentManager:
                         "is still serving a request; retry shortly.",
                         HTTPStatus.SERVICE_UNAVAILABLE,
                     )
+                self.store.begin_deployment(deployment_id, "auto_load", profile)
                 requested_names = self._requested_names_locked()
                 for victim in victims:
                     if self.handles.get(victim.target) is victim:
@@ -3334,29 +3509,16 @@ class DeploymentManager:
                 self._refresh_profile_locked(requested_names)
                 self.state = "switching" if not self.handles else self.state
                 self.error = None
-            for victim in victims:
-                print(f"[manager] evicting {victim.model.name} from {victim.target} to load {source.name}", flush=True)
-                victim.process.stop()
-
-            profile = {"mode": "single_large_model" if spec["multi"] else "single_gpu", "workload_kind": "coding_agent",
-                       "model": {"model": requested, **({} if spec["multi"] else {"lane": spec["target"]})}}
-            deployment_id = str(uuid.uuid4())
-            self.store.begin_deployment(deployment_id, "auto_load", profile)
-            run_dir = self.data_dir / "deployments" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            run_dir.mkdir(parents=True, exist_ok=True)
             try:
-                self._admit_vram(spec)
-                process = self._make_process(spec, run_dir)
-                process.start()
-                self._check_split(spec, process)
+                for victim in victims:
+                    print(f"[manager] evicting {victim.model.name} from {victim.target} to load {source.name}", flush=True)
+                    victim.process.stop()
+                self._start_process(spec, process)
             except BaseException as exc:
-                message = f"{spec['target']}: {exc}"
-                with self.lock:
-                    self.state = "ready" if self.handles else "error"
-                    self.error = message
+                message = self._restore_victims(victims, previous, f"{spec['target']}: {exc}")
                 self.store.update_deployment(deployment_id, "failed", error=message)
                 if isinstance(exc, AppError):
-                    raise
+                    raise AppError(message, exc.status) from exc
                 raise AppError(message, HTTPStatus.INTERNAL_SERVER_ERROR) from exc
 
             handle = ServerHandle(spec["target"], spec["model"], spec["lanes"], process, "coding_agent")
@@ -3373,6 +3535,7 @@ class DeploymentManager:
             print(f"[manager] loaded {source.name} on {spec['target']}", flush=True)
             return spec["target"], handle
         finally:
+            reservations.close()
             self.transition_lock.release()
 
     def _make_process(self, spec: dict[str, Any], run_dir: Path) -> LlamaServerProcess:
@@ -3994,7 +4157,11 @@ class ChatbotHTTPServer(ThreadingHTTPServer):
         app_state: "ApplicationState",
         cors_origins: list[str] | tuple[str, ...] | None = None,
         max_connections: int | None = None,
+        lan_access: LanAccess | None = None,
     ):
+        self.lan_access = lan_access or LanAccess(address[0])
+        if self.lan_access.token and "*" in (cors_origins or ()):
+            raise ValueError("Authenticated LAN mode requires explicit --cors-origin values.")
         if max_connections:
             self.max_connections = max_connections
         self._slots = threading.BoundedSemaphore(self.max_connections)
@@ -4065,6 +4232,8 @@ class ApplicationState:
         training_db = data_dir / "training.sqlite3"
         self.training = TrainingStore(training_db)
         self.leases = LeaseStore(training_db)
+        self.leases.inference_busy = self.manager.busy_lane_keys
+        self.manager.lane_leases = self.leases
         self.manager.lease_guard = self._lease_guard
         self.agent_jobs = (
             AgentJobs(data_dir / "agent_jobs.sqlite3", self._agent_job_preflight, self._agent_job_complete)
@@ -4233,7 +4402,8 @@ class ApplicationState:
 
     def _thinking_choices(self, model: ModelConfig) -> list[str]:
         try:
-            return thinking_choices(model_reasoning(resolve_model_path(self.config, model)))
+            capabilities = model_reasoning(resolve_model_path(self.config, model))
+            return thinking_choices({**capabilities, "thinking_toggle": True} if model.brilliance_root else capabilities)
         except (Exception, SystemExit):  # noqa: BLE001 - an unreadable file simply offers no levels
             return ["default"]
 
@@ -4837,6 +5007,8 @@ class ServiceControl:
         ]
         for origin in getattr(self.args, "cors_origin", []) or []:
             command.extend(["--cors-origin", origin])
+        for network in getattr(self.args, "lan_allow", []) or []:
+            command.extend(["--lan-allow", network])
         return command
 
     def _spawn_replacement(self) -> None:
@@ -4888,6 +5060,37 @@ class RequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # Seconds a connection may sit silent (a half-open client, an idle keep-alive) before its thread is released.
     timeout = 300
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        access = self.server.lan_access
+        if not access.token:
+            return True
+        if not access.permits(self.client_address[0]):
+            self.close_connection = True
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Client network is outside the LAN allowlist."})
+            return False
+        if self.command == "OPTIONS":
+            return True
+        if not access.authenticated(self.headers.get("Authorization", ""), self.headers.get(TOKEN_HEADER, "")):
+            self.close_connection = True
+            self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("WWW-Authenticate", 'Basic realm="Dual GPU Studio", charset="UTF-8"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self._write_common_headers()
+            self.end_headers()
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and self.command in {"POST", "DELETE"}:
+            host = self.headers.get("Host", "")
+            if origin not in {f"http://{host}", f"https://{host}"} and self._cors_origin() != origin:
+                self.close_connection = True
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Origin is outside the gateway allowlist."})
+                return False
+        return True
 
     def log_message(self, format: str, *args: Any) -> None:
         # BaseHTTPRequestHandler.log_request passes (request line, status, size); errors pass other shapes.
@@ -5701,6 +5904,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         state = self.server.app_state
         authorization = self.headers.get("Authorization", "")
         token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        access = getattr(self.server, "lan_access", None)
+        if token and access and access.token and access.authenticated(authorization, ""):
+            token = ""  # a gateway credential is never a project name or a recorded API key
         client = state.store.get_client(token) if token and token != "local" else None
         if client is not None:
             project_id = client.get("project_id")
@@ -6397,6 +6603,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable trusted-LAN access by binding the gateway to 0.0.0.0 (same as --host 0.0.0.0).",
     )
     parser.add_argument("--port", type=int, default=8090, help="Web UI port. Defaults to 8090.")
+    parser.add_argument("--lan-allow", action="append", default=[], metavar="CIDR",
+                        help="Allow this client subnet in authenticated LAN mode. Repeat for multiple subnets.")
     parser.add_argument(
         "--cors-origin",
         action="append",
@@ -6466,6 +6674,13 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.lan and args.host in LOOPBACK_HOSTS:
         args.host = "0.0.0.0"
+    try:
+        lan_access = LanAccess(args.host, args.lan_allow)
+        if lan_access.token and "*" in args.cors_origin:
+            raise ValueError("Authenticated LAN mode requires explicit --cors-origin values.")
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 2
     if args.replace_pid is not None and not wait_for_exit(args.replace_pid):
         print(f"WARNING: process {args.replace_pid} is still running; starting anyway.")
     config_path = Path(args.config).expanduser().resolve()
@@ -6567,11 +6782,9 @@ def main() -> int:
         state.close()
         return 0
 
-    if args.host not in LOOPBACK_HOSTS:
-        print("WARNING: This app has no authentication. Binding outside localhost exposes prompts and model controls.")
     if args.cors_origin:
         print(f"  CORS origins: {', '.join(args.cors_origin)}")
-    server = ChatbotHTTPServer((args.host, args.port), state, args.cors_origin)
+    server = ChatbotHTTPServer((args.host, args.port), state, args.cors_origin, lan_access=lan_access)
     state.control = ServiceControl(state, args)
     state.control.server = server
     local_url = f"http://127.0.0.1:{args.port}"

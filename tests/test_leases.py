@@ -41,6 +41,21 @@ def test_multi_lane_acquire_is_all_or_nothing(tmp_path):
     assert store.acquire("training:2", ["r9700"])["lanes"] == ["r9700"]  # r9700 was NOT left half-claimed
 
 
+def test_starting_split_excludes_new_and_revived_training_leases(tmp_path):
+    store, clock, _ = make(tmp_path)
+    old = store.acquire("training:old", ["r9700"], ttl_s=1)
+    with pytest.raises(LeaseError, match="leased"):
+        with store.reserve_inference({"r9700", "9070xt"}):
+            pytest.fail("an active training lease must block starting inference")
+    clock.now += 2
+    with store.reserve_inference({"r9700", "9070xt"}):
+        with pytest.raises(LeaseError, match="Inference is changing"):
+            store.acquire("training:new", ["9070xt"])
+        with pytest.raises(LeaseError, match="Inference is changing"):
+            store.renew(old["id"], old["token"])
+    assert store.acquire("training:new", ["9070xt"])["state"] == "active"
+
+
 def test_expired_leases_free_their_lanes_and_stale_tokens_cannot_act(tmp_path):
     store, clock, _ = make(tmp_path)
     first = store.acquire("training:1", ["r9700"], ttl_s=60)
@@ -158,6 +173,15 @@ def test_lease_http_lifecycle(live):
     assert call("DELETE", f"{base}/api/leases/{lease['id']}?token=bad")[0] == 403
     assert call("DELETE", f"{base}/api/leases/{lease['id']}?token={lease['token']}")[0] == 200
     assert call("GET", f"{base}/api/leases")[1]["lane_holders"] == {}
+
+
+def test_training_api_declines_lanes_reserved_by_a_starting_deployment(live):
+    state, base = live
+    with state.manager._reserve_lanes([{"lanes": state.config.lanes}], []):
+        for path, payload in (("/api/training/runs", {"name": "job"}), ("/api/leases", {"holder": "job"})):
+            status, result = call("POST", base + path, {**payload, "lanes": ["9070xt"]})
+            assert status == 409 and "Inference is changing" in result["error"]
+    assert call("POST", base + "/api/training/runs", {"name": "job", "lanes": ["9070xt"]})[0] == 200
 
 
 def test_inference_cannot_displace_training_and_training_cannot_displace_inference(live):

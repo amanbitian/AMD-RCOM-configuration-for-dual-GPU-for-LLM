@@ -56,6 +56,8 @@ class LeaseStore:
         self.path = Path(path)
         self.clock = clock
         self._host = host
+        self.inference_busy: Callable[[], set[str]] = set
+        self._starting_inference: dict[object, set[str]] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as connection:
             connection.executescript(SCHEMA)
@@ -113,6 +115,12 @@ class LeaseStore:
 
     def _claim(self, connection: sqlite3.Connection, lease_id: str, lanes: list[str], now: float) -> None:
         self._expire(connection, now)
+        for reserved in tuple(self._starting_inference.values()):
+            if reserved.intersection(lanes):
+                raise LeaseError("Inference is changing on the requested GPU lane(s).")
+        busy = self.inference_busy().intersection(lanes)
+        if busy:
+            raise LeaseError(f"Inference is loaded on lane(s) {', '.join(sorted(busy))}.")
         marks = ",".join("?" * len(lanes))
         taken = connection.execute(
             f"SELECT ll.lane, l.holder, l.expires_at FROM lease_lanes ll JOIN leases l ON l.id = ll.lease_id "
@@ -126,6 +134,36 @@ class LeaseStore:
                                [(lane, lease_id) for lane in lanes])
 
     # ------------------------------------------------------------------ public API
+
+    @contextmanager
+    def reserve_inference(self, lanes: set[str]):
+        """Order a launch against every new or revived training claim via SQLite's write lock."""
+        if not lanes:
+            yield
+            return
+        reservation = object()
+        with self._db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            self._expire(connection, now)
+            rows = connection.execute(
+                "SELECT ll.lane, l.holder FROM lease_lanes ll JOIN leases l ON l.id = ll.lease_id"
+            ).fetchall()
+            conflicts = [f"{row['lane']} is leased by {row['holder']}" for row in rows if row["lane"] in lanes]
+            if conflicts:
+                raise LeaseError("GPU lane unavailable: " + ", ".join(conflicts) + ".")
+            if any(lanes & reserved for reserved in tuple(self._starting_inference.values())):
+                raise LeaseError("Inference is already changing on the requested GPU lane(s).")
+            self._starting_inference[reservation] = lanes
+            try:
+                connection.execute("COMMIT")
+            except BaseException:
+                self._starting_inference.pop(reservation, None)
+                raise
+        try:
+            yield
+        finally:
+            self._starting_inference.pop(reservation, None)
 
     def acquire(
         self,
